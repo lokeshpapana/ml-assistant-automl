@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>AutoML Workspace</title>
-<link rel="stylesheet" href="/static/workspace.css" />
+<link rel="stylesheet" href="/static/workspace.css?v=chat-layout-20261220" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237C6CFF'/%3E%3Ctext x='16' y='23' font-size='19' text-anchor='middle' fill='%23fff' font-family='sans-serif'%3E%E2%9C%A6%3C/text%3E%3C/svg%3E" />
 </head>
 <body>
@@ -37,6 +37,9 @@
       <span class="pill" id="runPill" title="Current run status">
         <span class="dot" aria-hidden="true"></span><span id="runPillT">Idle</span>
       </span>
+      <button class="pill llm-pill warn" id="llmPill" type="button" title="Check free LLM provider status" aria-label="LLM provider status: checking">
+        <span class="dot" aria-hidden="true"></span><span id="llmPillT" class="llm-label">AI · Checking</span>
+      </button>
       <button class="iconbtn" id="paletteBtn" type="button" aria-label="Search (Ctrl or Command + K)" title="Search  ⌘K">⌕</button>
       <a class="iconbtn" id="helpBtn" href="/docs" target="_blank" rel="noopener" aria-label="API documentation and help" title="Help &amp; API docs">?</a>
       <button class="iconbtn" id="collapseBtn" type="button" aria-label="Collapse sidebar" title="Collapse sidebar">⇤</button>
@@ -117,30 +120,32 @@
         <div class="chatwrap">
           <div id="chatHero" class="chat-hero">
             <div class="chat-hero-mark" aria-hidden="true">✦</div>
-            <h2>What would you like to build?</h2>
-            <p>Describe your ML task, dataset, target, metric, or experiment.</p>
+            <h2>What would you like to do?</h2>
+            <p>Ask questions or manage projects, data, experiments, models, and reports. I’ll ask for missing details and explain each action.</p>
             <div class="sugs" id="chatSugs" style="margin-bottom:0"></div>
           </div>
-          <div class="thread" id="chatThread" aria-live="polite"></div>
-          <div class="typing" id="chatTyping"><span class="ticks"><i></i><i></i><i></i></span> agents working…</div>
+          <div class="chat-scroll" id="chatScroll">
+            <div class="thread" id="chatThread" aria-live="polite"></div>
+            <div class="sugs chat-quick-actions" id="chatSugs2"></div>
+          </div>
+          <div class="typing" id="chatTyping"><span class="ticks"><i></i><i></i><i></i></span><span class="typing-label">workspace agent working…</span></div>
           <div class="composer-wrap" id="chatComposerWrap">
             <div class="composer">
-              <label class="sr" for="chatInput">Message the AutoML agent</label>
-              <textarea id="chatInput" rows="1" placeholder="Ask the agent…" autocomplete="off"></textarea>
+              <label class="sr" for="chatInput">Message the workspace agent</label>
+              <textarea id="chatInput" rows="1" placeholder="Ask or instruct the workspace agent…" autocomplete="off"></textarea>
               <div class="composer-f">
-                <button class="chip" id="chipAttach" type="button"><i aria-hidden="true">⊕</i> Attach dataset</button>
-                <button class="chip" id="chipMetric" type="button"><i aria-hidden="true">◎</i> Choose metric</button>
-                <button class="chip" id="chipConstraint" type="button"><i aria-hidden="true">⌗</i> Add constraint</button>
+                <button class="chip" id="chipAttach" type="button" aria-label="Attach dataset" title="Attach dataset"><i aria-hidden="true">⊕</i> <span>Attach dataset</span></button>
+                <button class="chip" id="chipMetric" type="button" aria-label="Choose metric" title="Choose metric"><i aria-hidden="true">◎</i> <span>Choose metric</span></button>
+                <button class="chip" id="chipConstraint" type="button" aria-label="Add constraint" title="Add constraint"><i aria-hidden="true">⌗</i> <span>Add constraint</span></button>
                 <span class="sp"></span>
                 <button class="btn ghost sm" id="chatConfigBtn" type="button" title="Advanced run configuration">
-                  <i aria-hidden="true">⌗</i> Configure
+                  <i aria-hidden="true">⌗</i> <span>Configure</span>
                 </button>
                 <button class="btn pri" id="sendBtn" type="button">
                   Send <i aria-hidden="true">↑</i>
                 </button>
               </div>
             </div>
-            <div class="sugs" id="chatSugs2" style="justify-content:flex-start"></div>
           </div>
         </div>
       </section>
@@ -413,11 +418,11 @@
   </div>
   <div class="drawer-b" style="padding:0;display:flex;flex-direction:column">
     <div class="thread" id="drawerChatThread" aria-live="polite" style="flex:1;padding:var(--s5);gap:var(--s5)"></div>
-    <div class="typing" id="drawerChatTyping" style="padding:0 var(--s5)"><span class="ticks"><i></i><i></i><i></i></span> agents working…</div>
+    <div class="typing" id="drawerChatTyping" style="padding:0 var(--s5)"><span class="ticks"><i></i><i></i><i></i></span><span class="typing-label">workspace agent working…</span></div>
     <div style="padding:var(--s4) var(--s5) var(--s5)">
       <div class="composer">
-        <label class="sr" for="drawerChatInput">Message the AutoML agent</label>
-        <textarea id="drawerChatInput" rows="1" placeholder="Ask the agent…" autocomplete="off"></textarea>
+        <label class="sr" for="drawerChatInput">Message the workspace agent</label>
+        <textarea id="drawerChatInput" rows="1" placeholder="Ask or instruct the workspace agent…" autocomplete="off"></textarea>
         <div class="composer-f">
           <button class="chip" id="drawerChatMetrics" type="button"><i aria-hidden="true">◎</i> Metric</button>
           <button class="chip" id="drawerChatLab" type="button"><i aria-hidden="true">⚙</i> Model Lab</button>
@@ -429,10 +434,14 @@
   </div>
 </aside>
 
-<script src="/static/workspace.core.js"></script>
-<script src="/static/workspace.chat.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="/static/workspace.thinking.js"></script>
+<script src="/static/workspace.core.js?v=agent-chat-20261218"></script>
+<script src="/static/workspace.charts.js"></script>
+<script src="/static/workspace.results.js"></script>
+<script src="/static/workspace.chat.js?v=chat-layout-20261220"></script>
 <script src="/static/workspace.lab.js"></script>
 <script src="/static/workspace.drawer.js"></script>
-<script src="/static/workspace.report.js"></script>
+<script src="/static/workspace.report.js?v=agent-chat-20261218"></script>
 </body>
 </html>

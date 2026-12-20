@@ -13,6 +13,7 @@ import re
 import threading
 import time
 import uuid
+import warnings
 from datetime import UTC
 from pathlib import Path
 from typing import Any
@@ -25,11 +26,13 @@ from backend.agents import (
     ResearchAgent,
     TrainerAgent,
 )
+from backend.agents.intelligent_interviewer import IntelligentInterviewerAgent
 from backend.agents.common import _TARGET_COLUMN_CANDIDATES as _TARGET_CANDIDATES
 from backend.agents.common import Requirements, json_safe, parse_target_spec
 from backend.central_store import get_central_store
 from backend.config import settings
 from backend.mlflow_tracker import get_tracker
+from backend.project_planning import can_start_project, restore_requirements, save_interview_state
 from backend.ws_bus import get_event_bus
 
 IDLE = "IDLE"
@@ -99,6 +102,13 @@ def _safe(obj: Any) -> Any:
         return {"unserializable": str(type(obj))}
 
 
+def _is_project_evaluation_request(text: str) -> bool:
+    lowered = text.strip().lower()
+    asks_to_evaluate = re.search(r"\b(evaluate|audit|diagnose|check|review)\b", lowered)
+    project_scope = re.search(r"\b(project|run|experiment|model|dataset|work)\b", lowered)
+    return bool(asks_to_evaluate and (project_scope or lowered in {"evaluate", "review", "check"}))
+
+
 class AutoMLOrchestrator:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -107,7 +117,13 @@ class AutoMLOrchestrator:
         self.tracker = get_tracker()
         self.store = get_central_store()
 
-        self.interviewer = InterviewerAgent()
+        # Use intelligent interviewer if enabled
+        if getattr(settings, 'intelligent_mode', False):
+            self.interviewer = IntelligentInterviewerAgent()
+            print("[OK] Using Intelligent Interviewer (Llama 3.2 3B)")
+        else:
+            self.interviewer = InterviewerAgent()
+
         self.assistant = AssistantAgent()
         self.data_fetcher = DataFetcherAgent()
         self.researcher = ResearchAgent()
@@ -148,6 +164,23 @@ class AutoMLOrchestrator:
                 return {"status": "busy", "state": self.state}
 
             incoming = config or {}
+            requested_project = incoming.get("project_id")
+            restored = None
+            if requested_project:
+                project_memory = runlog.get_memory(str(requested_project))
+                allowed, missing = can_start_project(project_memory, incoming)
+                if not allowed:
+                    return {
+                        "status": "needs_project_discussion",
+                        "missing": missing,
+                    }
+                restored = restore_requirements(project_memory)
+                if restored:
+                    restored[0].confirm = True
+                    self.interviewer.reset(restored[0])
+                    self.interviewer.awaiting = restored[1]
+                    self.interviewer.memory = project_memory
+                    self._interview_project_id = str(requested_project)
             # Chat-driven starts ("yes") carry no run keys: keep the confirmed
             # interview instead of resetting to empty defaults (which used to
             # silently discard everything the user just told the agent).
@@ -155,7 +188,7 @@ class AutoMLOrchestrator:
                 self.interviewer.is_confirmed()
                 and bool(self.interviewer.requirements.goal)
                 and not any(k in incoming for k in _RUN_CONFIG_KEYS)
-            )
+            ) or bool(requested_project and restored)
             req = self.interviewer.requirements if keep_interview else Requirements()
             self.interviewer.reset(req)
             if incoming and not keep_interview:
@@ -166,7 +199,8 @@ class AutoMLOrchestrator:
                 confirm_feedback = self.interviewer.confirm_summary()
 
             self.requirements = self.interviewer.requirements
-            self.requirements.confirm = True
+            if not requested_project:
+                self.requirements.confirm = True
             # Chat action and direct config both express a starting-model hint.
             cfg_hint = (incoming or {}).get("model_hint")
             if cfg_hint:
@@ -457,6 +491,7 @@ class AutoMLOrchestrator:
                                 f"Target reached: {target_spec.metric}={record['target_metric']:.4f} "
                                 f"({target_spec.op} {target_spec.value})."
                             ),
+                            "reasoning": f"Target metric {target_spec.metric} exceeded threshold {target_spec.value} with value {record['target_metric']:.4f}, meeting the {target_spec.op} requirement. Campaign complete.",
                         }
                     )
                     break
@@ -476,6 +511,7 @@ class AutoMLOrchestrator:
                 )
 
             self._finalize()
+            self._evaluate_project_after_run()
 
         except Exception as exc:  # noqa: BLE001
             self.error = f"{type(exc).__name__}: {exc}"
@@ -499,6 +535,7 @@ class AutoMLOrchestrator:
                 runlog.remember(
                     self.project_id, "warnings", f"Run {self.run_id} failed: {self.error}"
                 )
+            self._evaluate_project_after_run()
 
         finally:
             self.finished_at = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -554,7 +591,149 @@ class AutoMLOrchestrator:
                 f"(iter #{best.get('iteration')}, target={best.get('target_metric')}).",
             )
 
+    def _evaluate_project_after_run(self) -> None:
+        if not self.project_id:
+            return
+        from backend.agents.project_evaluator import evaluate_and_persist_project, format_evaluation
+
+        try:
+            report = evaluate_and_persist_project(self.project_id)
+        except Exception as exc:  # noqa: BLE001
+            warnings.warn(
+                f"Post-run project evaluation failed: {type(exc).__name__}: {exc}",
+                stacklevel=2,
+            )
+            return
+        self._agent_reply(
+            format_evaluation(report),
+            self.project_id,
+            self.session_id,
+            agent="project_evaluator",
+        )
+
     # ------------------------------------------------------------------ messages
+
+    def _handle_mid_run_command(self, text: str, pid: str | None, sid: str | None) -> bool:
+        """Handle commands sent during training (show features, explain result, etc.).
+
+        Returns True if command was recognized and handled, False otherwise.
+        """
+        lowered = text.strip().lower()
+
+        # Command: show features / list features
+        if re.search(r"\b(show|list|what|tell me).*(feature|column)", lowered):
+            with self._lock:
+                cols = self.store.columns()
+                dtypes = self.store.dtypes()
+                feature_log = getattr(self.store, 'feature_log', [])
+
+                original_count = len(cols) - len(feature_log)
+                engineered_count = len(feature_log)
+
+                summary = f"Dataset has {len(cols)} total columns: {original_count} original + {engineered_count} engineered.\n\n"
+                summary += "**Original columns:** " + ", ".join(cols[:original_count]) + "\n\n"
+
+                if engineered_count > 0:
+                    summary += "**Engineered features:**\n"
+                    for feat in feature_log:
+                        summary += f"• {feat.get('name', 'unknown')} (from {feat.get('technique', 'research')})\n"
+
+                self._agent_reply(
+                    summary,
+                    pid,
+                    sid,
+                    reasoning=f"Dataset has {original_count} original columns plus {engineered_count} features from research",
+                    context={"columns": list(cols), "dtypes": dict(dtypes), "feature_log": feature_log}
+                )
+            return True
+
+        # Command: explain last result / what happened
+        if re.search(r"\b(explain|what happened|why|last result|last iteration)", lowered):
+            with self._lock:
+                if not self.iterations:
+                    self._agent_reply(
+                        "No iterations have completed yet — training just started.",
+                        pid,
+                        sid
+                    )
+                    return True
+
+                last_iter = self.iterations[-1]
+                model = last_iter.get("model", "unknown")
+                metric = last_iter.get("target_metric", 0)
+                iteration_num = last_iter.get("iteration", len(self.iterations) - 1)
+
+                # Build explanation
+                model_label = str(model).replace("_", " ")
+                explanation = f"**Iteration {iteration_num + 1}** trained {model_label} and achieved target metric: {metric:.4f}\n\n"
+
+                # Add hyperparameters if available
+                if last_iter.get("params"):
+                    explanation += "**Hyperparameters:**\n"
+                    for k, v in list(last_iter["params"].items())[:5]:
+                        explanation += f"• {k}: {v}\n"
+                    explanation += "\n"
+
+                # Add feature importance insight
+                if last_iter.get("feature_importance"):
+                    top_features = sorted(
+                        last_iter["feature_importance"].items(),
+                        key=lambda x: abs(x[1]) if x[1] is not None else 0,
+                        reverse=True
+                    )[:3]
+                    explanation += "**Top 3 features:**\n"
+                    for feat, imp in top_features:
+                        explanation += f"• {feat}: {imp:.4f}\n"
+
+                reasoning = f"Model {model} achieved metric {metric:.4f} with the shown hyperparameters. "
+                if last_iter.get("training_time_seconds"):
+                    reasoning += f"Training took {last_iter['training_time_seconds']:.1f}s. "
+
+                self._agent_reply(
+                    explanation,
+                    pid,
+                    sid,
+                    reasoning=reasoning,
+                    context={"iteration": last_iter}
+                )
+            return True
+
+        # Command: skip model <name>
+        skip_match = re.search(r"\b(skip|avoid|remove).*(xgboost|lightgbm|random.?forest|neural|svm|logistic|linear)", lowered)
+        if skip_match:
+            model_to_skip = skip_match.group(2).replace(" ", "_")
+
+            with self._lock:
+                if not self.trainer:
+                    self._agent_reply("No trainer is active yet.", pid, sid)
+                    return True
+
+                # Find and move the model to the end of the ladder
+                found = False
+                for i, candidate in enumerate(self.trainer.ladder):
+                    if model_to_skip in candidate["model"]:
+                        # Rotate ladder to push this model to the back
+                        self.trainer.ladder = self.trainer.ladder[:i] + self.trainer.ladder[i+1:] + [candidate]
+                        found = True
+                        break
+
+                if found:
+                    self._agent_reply(
+                        f"Skipping {model_to_skip} — moved to end of training queue.",
+                        pid,
+                        sid,
+                        reasoning=f"Rotated training ladder to avoid {model_to_skip} in upcoming iterations"
+                    )
+                else:
+                    self._agent_reply(
+                        f"Model '{model_to_skip}' not found in the training ladder.",
+                        pid,
+                        sid
+                    )
+            return True
+
+        # No command matched
+        return False
 
     def handle_message(self, message: dict[str, Any]) -> dict[str, Any]:
         event = message.get("event") or message.get("type")
@@ -585,15 +764,53 @@ class AutoMLOrchestrator:
             # state (pending goal/metric/"explicit" flags), otherwise a new
             # project silently starts from the last one's requirements.
             if pid and pid != getattr(self, "_interview_project_id", None):
-                if getattr(self, "_interview_project_id", None) is not None:
-                    self.interviewer.reset()
-                    self.interviewer.memory = runlog.get_memory(pid) if pid else {}
+                memory = runlog.get_memory(pid)
+                restored = restore_requirements(memory)
+                self.interviewer.reset(restored[0] if restored else None)
+                if restored:
+                    self.interviewer.awaiting = restored[1]
+                self.interviewer.memory = memory
                 self._interview_project_id = pid
             runlog.save_chat(pid, sid, "user", text)
+            if _is_project_evaluation_request(text):
+                if not pid:
+                    self._agent_reply(
+                        "Select a project first so I can evaluate its saved brief and run history.",
+                        pid,
+                        sid,
+                        agent="project_evaluator",
+                    )
+                    return {"status": "ok"}
+                from backend.agents.project_evaluator import (
+                    evaluate_and_persist_project,
+                    format_evaluation,
+                )
+
+                try:
+                    report = evaluate_and_persist_project(str(pid))
+                except RuntimeError as exc:
+                    self._agent_reply(
+                        f"I could not evaluate this project: {exc}",
+                        pid,
+                        sid,
+                        agent="project_evaluator",
+                    )
+                    return {"status": "ok"}
+                self._agent_reply(
+                    format_evaluation(report),
+                    pid,
+                    sid,
+                    agent="project_evaluator",
+                )
+                return {"status": "ok"}
             if self.state in (TRAINING, RESEARCH, DATA_FETCH):
                 if text.strip().lower() in {"stop", "stop training", "halt", "pause"}:
                     self.request_stop("chat-command")
                     return {"status": "stop_signal_sent"}
+                # Try mid-run commands first
+                cmd_result = self._handle_mid_run_command(text, pid, sid)
+                if cmd_result:
+                    return {"status": "ok"}
                 self._agent_reply(
                     "I'm in the middle of training — use the STOP button to pause, or wait.",
                     pid,
@@ -649,18 +866,44 @@ class AutoMLOrchestrator:
                     return {"status": "ok"}
                 prefix = self._apply_chat_action(action) + "\n"
             # 3. Normal interview flow — grounded in the live dataset + project.
-            self.interviewer.set_dataset_context(self._dataset_context(pid))
-            _, advanced = self.interviewer.ingest_chat(text)
-            self.requirements = self.interviewer.requirements
-            # The LLM only phrases the deterministic reply: extraction, numeric
-            # parsing and control flow stay in the interviewer, so a bad
-            # generation cannot corrupt state or invent facts.
-            plan = self._reply_plan(pid)
-            message, source = self.assistant.compose(plan)
-            self._agent_reply(
-                prefix + message if prefix else message,
-                pid,
-                sid,
+            # Use intelligent interviewer if available
+            if hasattr(self.interviewer, 'chat'):
+                # Intelligent conversational mode
+                response = self.interviewer.chat(text)
+                self.requirements = self.interviewer.get_requirements() or self.requirements
+                self._agent_reply(response, pid, sid, agent="interviewer")
+
+                # Check if interview is complete and ready to start
+                if self.interviewer.is_complete():
+                    self._agent_reply(
+                        "Great! All set. Type 'start' when you're ready to begin training!",
+                        pid,
+                        sid,
+                        agent="interviewer"
+                    )
+                return {"status": "ok"}
+            else:
+                # Original rule-based mode
+                self.interviewer.set_dataset_context(self._dataset_context(pid))
+                _, advanced = self.interviewer.ingest_chat(text)
+                self.requirements = self.interviewer.requirements
+                if pid:
+                    memory = runlog.get_memory(pid)
+                    save_interview_state(
+                        pid,
+                        self.requirements,
+                        self.interviewer.awaiting,
+                        memory.get("project_brief"),
+                    )
+                # The LLM only phrases the deterministic reply: extraction, numeric
+                # parsing and control flow stay in the interviewer, so a bad
+                # generation cannot corrupt state or invent facts.
+                plan = self._reply_plan(pid)
+                message, source = self.assistant.compose(plan)
+                self._agent_reply(
+                    prefix + message if prefix else message,
+                    pid,
+                    sid,
                 source=source,
                 provider_error=self.assistant.last_error,
             )
@@ -756,6 +999,8 @@ class AutoMLOrchestrator:
                 target = target or mem.get("target")
             except Exception:
                 prov = {}
+            if not (prov.get("source") or prov.get("path")):
+                return {}
         if target and target not in cols:
             target = None
         # Fall back to an explicit target/label-like column only — never the
@@ -910,6 +1155,9 @@ class AutoMLOrchestrator:
         dataset: dict | None = None,
         source: str = "assistant",
         provider_error: str | None = None,
+        agent: str = "interviewer",
+        reasoning: str | None = None,
+        context: dict | None = None,
     ) -> None:
         """Emit an agent turn, persist it, and compact oversized sessions.
 
@@ -920,12 +1168,15 @@ class AutoMLOrchestrator:
         ``source`` labels how the text was produced ("llm" | "fallback" |
         "assistant") so the UI never presents a deterministic fallback as an
         LLM answer. ``provider_error`` surfaces provider failures to the user.
+        ``reasoning`` provides explanation for agent decisions (Phase 2 enhancement).
+        ``context`` provides structured data for rich UI display (Phase 2 enhancement).
         """
         payload: dict[str, Any] = {
             "type": "chat_response",
             "role": "agent",
             "text": text,
             "stage": self.interviewer.session.stage,
+            "agent": agent,
             "project_id": pid,
             "session_id": sid,
             "source": source,
@@ -934,8 +1185,12 @@ class AutoMLOrchestrator:
             payload["provider_error"] = provider_error
         if dataset:
             payload["dataset"] = dataset
+        if reasoning:
+            payload["reasoning"] = reasoning
+        if context:
+            payload["context"] = context
         self._emit(payload)
-        runlog.save_chat(pid, sid, "agent", text, agent="interviewer")
+        runlog.save_chat(pid, sid, "agent", text, agent=agent)
         if sid:
             runlog.compact_session(sid, pid)
 
@@ -1272,8 +1527,20 @@ _orchestrator: AutoMLOrchestrator | None = None
 
 
 def get_orchestrator() -> AutoMLOrchestrator:
+    """Get or create the singleton orchestrator instance.
+
+    Uses IntelligentAutoMLOrchestrator if INTELLIGENT_MODE is enabled,
+    otherwise uses standard AutoMLOrchestrator.
+    """
     global _orchestrator
     with _orchestrator_lock:
         if _orchestrator is None:
-            _orchestrator = AutoMLOrchestrator()
+            # Check if intelligent mode is enabled
+            intelligent_mode = getattr(settings, 'intelligent_mode', False)
+
+            if intelligent_mode:
+                from backend.intelligent_orchestrator import IntelligentAutoMLOrchestrator
+                _orchestrator = IntelligentAutoMLOrchestrator()
+            else:
+                _orchestrator = AutoMLOrchestrator()
         return _orchestrator

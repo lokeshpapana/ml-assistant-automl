@@ -26,15 +26,17 @@ class ResearchAgent:
         emit: Callable[[dict[str, Any]], None],
         max_features: int = 6,
     ) -> list[dict[str, Any]]:
+        columns = store.columns()
+
         emit(
             {
                 "type": "agent_message",
                 "agent": "research",
                 "text": "Searching papers for feature-engineering techniques…",
+                "reasoning": f"Querying papers for techniques applicable to columns: {', '.join(columns[:5])}{'...' if len(columns) > 5 else ''}. Task type: {requirements.task_type}, Goal: {requirements.goal or 'general ML'}.",
             }
         )
 
-        columns = store.columns()
         dtypes = store.dtypes()
         recommendations = self.client.get_recommendations(
             columns=columns,
@@ -98,6 +100,7 @@ class ResearchAgent:
                         "type": "agent_message",
                         "agent": "research",
                         "text": f"Applied technique from paper {feat.get('paper_id', '?')}: added feature '{applied_feat['name']}'.",
+                        "reasoning": f"Feature derived from paper {feat.get('paper_id', '')} using technique '{feat.get('technique', '')}'. Description: {feat.get('description', 'N/A')[:100]}.",
                     }
                 )
             except Exception as exc:  # keep the loop alive for any single bad spec
@@ -106,6 +109,7 @@ class ResearchAgent:
                         "type": "agent_message",
                         "agent": "research",
                         "text": f"Skipped feature '{feat.get('name')}': {exc}",
+                        "reasoning": f"Could not apply feature from paper {feat.get('paper_id', 'unknown')}: {str(exc)[:200]}. Continuing with other features.",
                     }
                 )
 

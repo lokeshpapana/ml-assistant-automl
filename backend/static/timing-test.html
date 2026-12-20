@@ -1,0 +1,505 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ML Assistant - Conversation Timing Test</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            max-width: 1200px;
+            margin: 0 auto;
+            background: white;
+            border-radius: 16px;
+            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
+            overflow: hidden;
+        }
+        header {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 30px;
+            text-align: center;
+        }
+        h1 {
+            font-size: 2em;
+            margin-bottom: 10px;
+        }
+        .subtitle {
+            opacity: 0.9;
+            font-size: 1.1em;
+        }
+        .content {
+            padding: 30px;
+        }
+        .test-controls {
+            display: flex;
+            gap: 15px;
+            margin-bottom: 30px;
+            flex-wrap: wrap;
+        }
+        button {
+            padding: 12px 24px;
+            font-size: 16px;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-weight: 600;
+            transition: all 0.3s ease;
+        }
+        .btn-primary {
+            background: #667eea;
+            color: white;
+        }
+        .btn-primary:hover {
+            background: #5568d3;
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.4);
+        }
+        .btn-secondary {
+            background: #48bb78;
+            color: white;
+        }
+        .btn-secondary:hover {
+            background: #38a169;
+        }
+        .btn-danger {
+            background: #f56565;
+            color: white;
+        }
+        .btn-danger:hover {
+            background: #e53e3e;
+        }
+        .status-box {
+            padding: 20px;
+            background: #f7fafc;
+            border-radius: 8px;
+            margin-bottom: 20px;
+            border-left: 4px solid #667eea;
+        }
+        .status-box.connected {
+            border-color: #48bb78;
+            background: #f0fff4;
+        }
+        .status-box.error {
+            border-color: #f56565;
+            background: #fff5f5;
+        }
+        .chat-area {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            margin-bottom: 20px;
+        }
+        .chat-panel {
+            border: 2px solid #e2e8f0;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        .panel-header {
+            background: #667eea;
+            color: white;
+            padding: 15px;
+            font-weight: 600;
+        }
+        .panel-content {
+            padding: 20px;
+            height: 400px;
+            overflow-y: auto;
+        }
+        .message {
+            margin-bottom: 15px;
+            padding: 12px;
+            border-radius: 8px;
+            line-height: 1.5;
+        }
+        .message.user {
+            background: #e6f2ff;
+            border-left: 4px solid #667eea;
+        }
+        .message.agent {
+            background: #f0fff4;
+            border-left: 4px solid #48bb78;
+        }
+        .message-time {
+            font-size: 0.85em;
+            color: #718096;
+            margin-top: 5px;
+        }
+        .timing-info {
+            font-size: 0.9em;
+            color: #f56565;
+            font-weight: 600;
+            margin-top: 5px;
+        }
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+            margin-top: 20px;
+        }
+        .stat-card {
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: white;
+            padding: 20px;
+            border-radius: 8px;
+            text-align: center;
+        }
+        .stat-value {
+            font-size: 2em;
+            font-weight: bold;
+            margin: 10px 0;
+        }
+        .stat-label {
+            font-size: 0.9em;
+            opacity: 0.9;
+        }
+        .log-entry {
+            font-family: 'Courier New', monospace;
+            font-size: 0.9em;
+            padding: 8px;
+            background: #2d3748;
+            color: #48bb78;
+            margin-bottom: 5px;
+            border-radius: 4px;
+        }
+        .thinking {
+            display: inline-block;
+            margin-left: 10px;
+        }
+        .thinking span {
+            animation: blink 1.4s infinite both;
+            font-size: 1.5em;
+        }
+        .thinking span:nth-child(2) {
+            animation-delay: 0.2s;
+        }
+        .thinking span:nth-child(3) {
+            animation-delay: 0.4s;
+        }
+        @keyframes blink {
+            0%, 80%, 100% { opacity: 0; }
+            40% { opacity: 1; }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <header>
+            <h1>🧠 ML Assistant Conversation Timing Test</h1>
+            <p class="subtitle">Real-time conversation analysis with detailed timing metrics</p>
+        </header>
+
+        <div class="content">
+            <div class="status-box" id="statusBox">
+                <strong>Status:</strong> <span id="statusText">Not connected</span>
+                <span class="thinking" id="thinkingIndicator" style="display: none;"><span>.</span><span>.</span><span>.</span></span>
+            </div>
+
+            <div class="test-controls">
+                <button class="btn-primary" onclick="connectWS()">Connect WebSocket</button>
+                <button class="btn-secondary" onclick="runSimpleTest()">Run Simple Test (3 messages)</button>
+                <button class="btn-secondary" onclick="runFullTest()">Run Full Scenario (7 messages)</button>
+                <button class="btn-danger" onclick="clearResults()">Clear Results</button>
+                <button class="btn-primary" onclick="exportLog()">Export JSON Log</button>
+            </div>
+
+            <div class="chat-area">
+                <div class="chat-panel">
+                    <div class="panel-header">💬 Conversation</div>
+                    <div class="panel-content" id="chatMessages"></div>
+                </div>
+
+                <div class="chat-panel">
+                    <div class="panel-header">📊 System Logs</div>
+                    <div class="panel-content" id="systemLogs"></div>
+                </div>
+            </div>
+
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <div class="stat-label">Messages Sent</div>
+                    <div class="stat-value" id="msgCount">0</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Average Response</div>
+                    <div class="stat-value" id="avgTime">0.00s</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Fastest Response</div>
+                    <div class="stat-value" id="minTime">-</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Slowest Response</div>
+                    <div class="stat-value" id="maxTime">-</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        let ws = null;
+        let projectId = null;
+        let sessionId = null;
+        let messageLog = [];
+        let timingStats = [];
+        let currentMessageStart = null;
+        let waitingForResponse = false;
+
+        function log(message, type = 'info') {
+            const logsDiv = document.getElementById('systemLogs');
+            const timestamp = new Date().toLocaleTimeString('en-US', { hour12: false, fractionalSecondDigits: 3 });
+            const entry = document.createElement('div');
+            entry.className = 'log-entry';
+            entry.textContent = `[${timestamp}] ${message}`;
+            logsDiv.appendChild(entry);
+            logsDiv.scrollTop = logsDiv.scrollHeight;
+        }
+
+        function updateStatus(text, state = 'default') {
+            const statusBox = document.getElementById('statusBox');
+            const statusText = document.getElementById('statusText');
+            statusText.textContent = text;
+            statusBox.className = 'status-box';
+            if (state === 'connected') statusBox.classList.add('connected');
+            if (state === 'error') statusBox.classList.add('error');
+        }
+
+        function showThinking(show) {
+            document.getElementById('thinkingIndicator').style.display = show ? 'inline-block' : 'none';
+        }
+
+        function generateId() {
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+                const r = Math.random() * 16 | 0;
+                const v = c === 'x' ? r : (r & 0x3 | 0x8);
+                return v.toString(16);
+            });
+        }
+
+        function connectWS() {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                log('Already connected', 'warn');
+                return;
+            }
+
+            projectId = generateId();
+            sessionId = generateId();
+
+            log('Connecting to WebSocket...');
+            updateStatus('Connecting...', 'default');
+
+            const url = `ws://localhost:8000/ws/automl?project_id=${projectId}`;
+            ws = new WebSocket(url);
+
+            ws.onopen = () => {
+                log('✓ WebSocket connected');
+                updateStatus(`Connected (Project: ${projectId.substring(0, 8)}...)`, 'connected');
+            };
+
+            ws.onmessage = (event) => {
+                const data = JSON.parse(event.data);
+                handleWSMessage(data);
+            };
+
+            ws.onerror = (error) => {
+                log(`✗ WebSocket error: ${error}`, 'error');
+                updateStatus('Error connecting', 'error');
+            };
+
+            ws.onclose = () => {
+                log('WebSocket closed');
+                updateStatus('Disconnected', 'default');
+            };
+        }
+
+        function handleWSMessage(data) {
+            const msgType = data.type;
+            log(`Received: ${msgType}`);
+
+            if (msgType === 'snapshot') {
+                log('Received initial snapshot');
+                return;
+            }
+
+            if (waitingForResponse && currentMessageStart) {
+                const elapsed = (Date.now() - currentMessageStart) / 1000;
+                log(`Response received in ${elapsed.toFixed(3)}s`);
+
+                timingStats.push(elapsed);
+                updateStats();
+
+                waitingForResponse = false;
+                showThinking(false);
+
+                // Extract response
+                let response = data.detail || data.message || data.response || JSON.stringify(data);
+                addMessage('agent', response, elapsed);
+            }
+        }
+
+        async function sendMessage(text) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                log('✗ Not connected', 'error');
+                alert('Please connect WebSocket first');
+                return;
+            }
+
+            log(`Sending message: "${text}"`);
+            addMessage('user', text);
+
+            const message = {
+                event: 'chat',
+                message: text,
+                project_id: projectId,
+                session_id: sessionId,
+                config: {}
+            };
+
+            currentMessageStart = Date.now();
+            waitingForResponse = true;
+            showThinking(true);
+
+            ws.send(JSON.stringify(message));
+        }
+
+        function addMessage(role, text, timing = null) {
+            const chatDiv = document.getElementById('chatMessages');
+            const msgDiv = document.createElement('div');
+            msgDiv.className = `message ${role}`;
+
+            const textDiv = document.createElement('div');
+            textDiv.textContent = text;
+            msgDiv.appendChild(textDiv);
+
+            const timeDiv = document.createElement('div');
+            timeDiv.className = 'message-time';
+            timeDiv.textContent = new Date().toLocaleTimeString();
+            msgDiv.appendChild(timeDiv);
+
+            if (timing !== null) {
+                const timingDiv = document.createElement('div');
+                timingDiv.className = 'timing-info';
+                timingDiv.textContent = `⏱ ${timing.toFixed(3)}s`;
+                msgDiv.appendChild(timingDiv);
+            }
+
+            chatDiv.appendChild(msgDiv);
+            chatDiv.scrollTop = chatDiv.scrollHeight;
+
+            messageLog.push({ role, text, timing, timestamp: new Date().toISOString() });
+        }
+
+        function updateStats() {
+            if (timingStats.length === 0) return;
+
+            const avg = timingStats.reduce((a, b) => a + b, 0) / timingStats.length;
+            const min = Math.min(...timingStats);
+            const max = Math.max(...timingStats);
+
+            document.getElementById('msgCount').textContent = timingStats.length;
+            document.getElementById('avgTime').textContent = avg.toFixed(2) + 's';
+            document.getElementById('minTime').textContent = min.toFixed(2) + 's';
+            document.getElementById('maxTime').textContent = max.toFixed(2) + 's';
+        }
+
+        async function runSimpleTest() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                connectWS();
+                await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+
+            log('=== Starting Simple Test ===');
+
+            await sendMessage('Hello');
+            await new Promise(resolve => setTimeout(resolve, 3000));
+
+            await sendMessage('I want to predict house prices');
+            await new Promise(resolve => setTimeout(resolve, 3000));
+
+            await sendMessage('I have 1000 samples with 10 features');
+
+            log('=== Simple Test Complete ===');
+        }
+
+        async function runFullTest() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                connectWS();
+                await new Promise(resolve => setTimeout(resolve, 2000));
+            }
+
+            log('=== Starting Full Scenario Test ===');
+
+            const messages = [
+                "Hi! I need help building a machine learning model",
+                "We're a telecom company and we want to predict customer churn. We're losing customers and want to identify who's likely to leave so we can reach out to them proactively.",
+                "We have historical data with customer demographics, usage patterns, billing information, and customer service interactions. About 100,000 customer records with whether they churned or not.",
+                "We need at least 80% accuracy. It's more important to catch customers who will churn (high recall) even if we get some false positives. The model needs to run predictions weekly.",
+                "How long will it take to build this model? And what algorithms would work best for this type of problem?",
+                "Yes, we can provide the data as CSV files. We also want to understand which features are most important in predicting churn.",
+                "Sounds good! Let's get started with the project."
+            ];
+
+            for (let i = 0; i < messages.length; i++) {
+                await sendMessage(messages[i]);
+                await new Promise(resolve => setTimeout(resolve, 4000));
+            }
+
+            log('=== Full Scenario Test Complete ===');
+        }
+
+        function clearResults() {
+            document.getElementById('chatMessages').innerHTML = '';
+            document.getElementById('systemLogs').innerHTML = '';
+            messageLog = [];
+            timingStats = [];
+            updateStats();
+            log('Results cleared');
+        }
+
+        function exportLog() {
+            const exportData = {
+                test_metadata: {
+                    timestamp: new Date().toISOString(),
+                    project_id: projectId,
+                    session_id: sessionId,
+                    total_messages: messageLog.length
+                },
+                conversation: messageLog,
+                timing_stats: {
+                    count: timingStats.length,
+                    times: timingStats,
+                    average: timingStats.length > 0 ? timingStats.reduce((a, b) => a + b, 0) / timingStats.length : 0,
+                    min: timingStats.length > 0 ? Math.min(...timingStats) : 0,
+                    max: timingStats.length > 0 ? Math.max(...timingStats) : 0
+                }
+            };
+
+            const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `conversation_log_${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+            a.click();
+            URL.revokeObjectURL(url);
+
+            log('Log exported to JSON file');
+        }
+
+        // Auto-connect on load
+        window.onload = () => {
+            log('Page loaded - Ready to test');
+            log('Click "Connect WebSocket" to begin');
+        };
+    </script>
+</body>
+</html>

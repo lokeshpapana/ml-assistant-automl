@@ -7,7 +7,8 @@ import uuid
 import pandas as pd
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient, ASGITransport
+from conftest import approve_project_brief_for_test
+from httpx import ASGITransport, AsyncClient
 
 from backend import runlog
 from backend.main import app
@@ -264,9 +265,8 @@ def test_parse_action_recognizes_intents():
 def test_candidate_ladder_params_match_estimators():
     """Regression: hunt-phase rungs passed `learning_rate` to RandomForest,
     raising TypeError and failing any run that reached them."""
-    from ml.models.registry import instantiate_model
-
     from backend.agents.trainer import build_candidate_ladder
+    from ml.models.registry import instantiate_model
 
     for task in ("classification", "regression"):
         for rung in build_candidate_ladder(task):
@@ -283,6 +283,7 @@ async def test_resume_continues_from_checkpoint(client):
     pid = await _project(client, "resume")
     cfg = {"goal": "resume probe", "dataset_source": "synthetic", "max_rows": 500,
            "max_iterations": 50, "target_column": "target", "metric": "accuracy >= 0.99999"}
+    approve_project_brief_for_test(pid, cfg)
     r = await client.post("/automl/start", json={"project_id": pid, "config": cfg})
     assert r.json()["status"] == "started"
     run_id = None
@@ -447,6 +448,7 @@ async def test_run_lifecycle_persists_events_and_record(client):
     pid = await _project(client, "runlife")
     cfg = {"goal": "test run", "dataset_source": "synthetic", "max_rows": 400,
            "max_iterations": 1, "target_column": "target", "metric": "accuracy >= 0.995"}
+    approve_project_brief_for_test(pid, cfg)
     r = await client.post("/automl/start", json={"project_id": pid, "config": cfg})
     assert r.json()["status"] == "started"
     run_id = None
@@ -488,6 +490,7 @@ async def test_progress_is_stage_based_not_fake(client):
     pid = await _project(client, "prog")
     cfg = {"goal": "g", "dataset_source": "synthetic", "max_rows": 300,
            "max_iterations": 2, "target_column": "target", "metric": "accuracy >= 0.995"}
+    approve_project_brief_for_test(pid, cfg)
     await client.post("/automl/start", json={"project_id": pid, "config": cfg})
     run_id = None
     for _ in range(900):

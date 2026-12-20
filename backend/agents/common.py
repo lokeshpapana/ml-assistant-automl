@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import numpy as np
@@ -216,3 +217,40 @@ def json_safe(obj: Any) -> Any:
     if isinstance(converted, float) and not math.isfinite(converted):
         return None
     return converted
+
+
+@dataclass
+class AgentMessage:
+    """Structured agent communication with explanation/reasoning fields."""
+    agent: str
+    text: str
+    reasoning: str | None = None
+    context: dict[str, Any] | None = None
+    timestamp: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return JSON-safe dict for event emission."""
+        return json_safe({
+            "agent": self.agent,
+            "text": self.text,
+            "reasoning": self.reasoning,
+            "context": self.context,
+            "timestamp": self.timestamp,
+        })
+
+
+def create_agent_message(
+    agent: str,
+    text: str,
+    reasoning: str | None = None,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Helper function to construct an AgentMessage with current timestamp."""
+    msg = AgentMessage(
+        agent=agent,
+        text=text,
+        reasoning=reasoning,
+        context=context,
+        timestamp=datetime.now(UTC).isoformat(),
+    )
+    return msg.to_dict()

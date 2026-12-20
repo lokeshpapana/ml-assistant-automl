@@ -14,25 +14,31 @@ PAGES.reports = async function () {
     wireErrorBox(host, PAGES.reports);
     return;
   }
-  const done = runs.filter((r) => r.status === "done" || r.best);
-  if (!done.length) {
+  const reportable = runs.filter((r) => {
+    const status = String(r.status || "").toLowerCase();
+    return status === "done" || status === "failed" || !!r.best;
+  });
+  if (!reportable.length) {
     host.innerHTML = emptyState("✎", "No reports",
-      "Completed model reports will appear here once a run finishes evaluating.",
+      "Completed model reports and failed-run diagnostics will appear here.",
       '<button class="btn pri" data-go="lab" type="button"><i aria-hidden="true">▶</i> Run an experiment</button>');
     const g = el('[data-go="lab"]', host);
     if (g) g.onclick = () => { location.hash = "#/projects/" + sel.projectId + "/lab"; };
     return;
   }
   host.innerHTML = '<div class="card flush"><div class="tbl-scroll"><table class="tbl">' +
-    "<thead><tr><th>Model</th><th>Experiment</th><th>Dataset</th><th>Metric</th><th>Target met</th><th>Finished</th><th></th></tr></thead><tbody>" +
-    done.map((r) => {
+    "<thead><tr><th>Model / status</th><th>Experiment</th><th>Dataset</th><th>Metric</th><th>Result</th><th>Finished</th><th></th></tr></thead><tbody>" +
+    reportable.map((r) => {
       const b = r.best || {}, ds = r.dataset || {};
+      const failed = String(r.status || "").toLowerCase() === "failed";
       return '<tr class="clickable" data-rep="' + esc(r.run_id) + '">' +
-        "<td><b>" + esc(modelName(b.model || "—")) + "</b></td>" +
+        "<td><b>" + esc(b.model ? modelName(b.model) : (failed ? "Failed run" : titleCase(r.status || "Run"))) + "</b>" +
+        (failed && r.error ? '<div class="hint">' + esc(String(r.error).slice(0, 100)) + "</div>" : "") + "</td>" +
         '<td class="mono hint">' + esc(r.run_id) + "</td>" +
         '<td class="muted">' + esc(ds.target_column || "—") + ' <span class="hint">· ' + esc(nf(ds.rows)) + " rows</span></td>" +
         '<td class="num">' + esc(num(b.target_metric)) + "</td>" +
-        "<td>" + (b.target_met === undefined ? '<span class="hint">—</span>'
+        "<td>" + (failed ? '<span class="badge warn">failed</span>'
+          : b.target_met === undefined ? '<span class="hint">—</span>'
           : b.target_met ? '<span class="badge ok">met</span>' : '<span class="badge warn">not met</span>') + "</td>" +
         '<td class="muted">' + esc(ago(r.completed_at || r.started_at)) + "</td>" +
         '<td><div class="tbl-act"><button class="btn ghost sm" data-open="' + esc(r.run_id) + '" type="button">Open report</button></div></td></tr>';
@@ -66,7 +72,7 @@ PAGES.report = async function () {
   try { diag = await api("/runs/" + rid + "/diagnostics"); cache.diag = diag; } catch (e) {}
   try { rep = cache.report = await api("/projects/" + sel.projectId + "/report?format=json"); } catch (e) {}
 
-  $("repName").textContent = best.model ? modelName(best.model) : "Model report";
+  $("repName").textContent = best.model ? modelName(best.model) : (r.error ? "Failed run report" : "Model report");
   $("repMeta").textContent = [ds.target_column ? ds.target_column + " dataset" : null, nf(ds.rows) + " rows",
     "experiment " + rid, ago(r.completed_at || r.started_at)].filter(Boolean).join(" · ");
 
@@ -96,6 +102,7 @@ PAGES.report = async function () {
   const conf = diag && diag.confusion_matrix;
   const roc = diag && diag.roc;
   const pr = diag && diag.pr;
+  const taskType = (diag && diag.task_type) || ds.task_type || "";
   const fi = best.feature_importance || {};
   const repro = (rep && rep.reproducibility) || {};
 
@@ -108,10 +115,14 @@ PAGES.report = async function () {
     const alt = k === "roc_auc" && roc && isFinite(roc.auc) ? roc.auc
       : diag && diag.metrics_recomputed ? diag.metrics_recomputed[k] : null;
     if (!isFinite(alt) || !alt) return null;
-    return { value: num(alt), note: "recomputed from saved predictions — the trainer stored " + num(stored) };
+    return { value: num(alt), note: "recomputed from saved dataset snapshot — the trainer stored " + num(stored) };
   };
 
   host.innerHTML =
+    (r.error
+      ? '<div class="sect"><div class="errbox"><div class="eh"><i aria-hidden="true">!</i>Run failed</div>' +
+        "<p>" + esc(String(r.error)) + "</p></div></div>" : "") +
+
     '<div class="sect">' + sectHead("Key metrics") +
     (keys.length
       ? '<div class="kpis">' + keys.map((k) => {
@@ -125,9 +136,23 @@ PAGES.report = async function () {
         " — goal " + esc(String((r.config && r.config.metric) || "—")) + "</p>"
       : "") + "</div>" +
 
+    (diag
+      ? '<p class="hint">Diagnostics are recomputed against the saved dataset snapshot, not an independent holdout set.</p>'
+      : "") +
+
     (conf
       ? '<div class="sect">' + sectHead("Confusion matrix") +
-        '<div class="chartbox">' + confusionMatrix(conf) + "</div></div>" : "") +
+        '<div class="chartbox">' + confusionMatrix(conf) + "</div></div>"
+      : taskType.toLowerCase().indexOf("regression") >= 0
+        ? '<div class="sect">' + sectHead("Confusion matrix") + '<p class="hint">Not applicable to regression.</p></div>'
+        : !best.model
+          ? '<div class="sect">' + sectHead("Confusion matrix") + '<p class="hint">Unavailable: this run did not produce a trained model or predictions.</p></div>'
+          : "") +
+
+    (diag && diag.error_examples && diag.error_examples.length
+      ? '<div class="sect">' + sectHead("Largest prediction errors",
+          '<span class="hint">up to five rows from the saved dataset snapshot</span>') +
+        errorExamplesTable(diag.error_examples) + "</div>" : "") +
 
     (roc
       ? '<div class="sect">' + sectHead("ROC curve", '<span class="hint">AUC ' + esc(num(roc.auc)) + "</span>") +
@@ -167,9 +192,10 @@ PAGES.report = async function () {
     '<div class="sect">' + sectHead("Model details") +
     '<div class="kv">' +
     kv("Model", modelName(best.model || "—")) +
-    kv("Parameters", Object.keys(best.hyperparameters || {}).length
-      ? Object.entries(best.hyperparameters).map((e) => e[0] + "=" + e[1]).join(", ")
-      : "library defaults") +
+    kv("Parameters", !best.model ? "No model was trained"
+      : Object.keys(best.hyperparameters || {}).length
+        ? Object.entries(best.hyperparameters).map((e) => e[0] + "=" + e[1]).join(", ")
+        : "library defaults") +
     kv("Dataset", (ds.source || "—") + " · " + nf(ds.rows) + " rows · " + nf((ds.columns || []).length) + " columns") +
     kv("Target", ds.target_column || "—") +
     kv("Features", nf(best.n_features)) +
@@ -1004,5 +1030,8 @@ paintSaveState();
 connectWS();
 initChartHover();
 setInterval(paintLink, 3000);
+$("llmPill").addEventListener("click", () => refreshLLMStatus(true));
+refreshLLMStatus();
+setInterval(refreshLLMStatus, 90000);
 autoGrow();
 render();

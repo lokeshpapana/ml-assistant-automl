@@ -153,6 +153,7 @@ class TrainerAgent:
                 "type": "agent_message",
                 "agent": "trainer",
                 "text": f"Iteration {iteration + 1}: training '{model_name}' with params {params or 'default'}…",
+                "reasoning": f"Trying {model_name} because it's next in the candidate ladder (position {(self.start_index + iteration) % len(self.ladder)}) for {self.task_type}. Parameters: {params or 'using library defaults'}.",
             }
         )
 
@@ -191,6 +192,7 @@ class TrainerAgent:
                         "type": "agent_message",
                         "agent": "trainer",
                         "text": f"Excluded {len(drop_cols)} disabled feature(s): {', '.join(drop_cols)}.",
+                        "reasoning": f"Soft-excluded {len(drop_cols)} features based on user request or Features page settings. Excluded base columns: {', '.join(excluded[:5])}{'...' if len(excluded) > 5 else ''}. This keeps the working table intact for reversibility.",
                     }
                 )
         else:

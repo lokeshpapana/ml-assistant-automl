@@ -259,12 +259,18 @@ def log_event(
     _with_retry("log_event", _op)
 
 
-def list_events(run_id: str, limit: int = 1000) -> list[dict]:
+def list_events(run_id: str, limit: int = 1000, offset: int = 0) -> list[dict]:
     if not enabled() or not run_id:
         return []
     try:
         with _Session() as db:
-            q = select(RunEvent).where(RunEvent.run_id == run_id).order_by(RunEvent.ts).limit(limit)
+            q = (
+                select(RunEvent)
+                .where(RunEvent.run_id == run_id)
+                .order_by(RunEvent.ts)
+                .offset(offset)
+                .limit(limit)
+            )
             out = []
             for r in db.execute(q).scalars().all():
                 out.append(
@@ -310,12 +316,17 @@ def save_chat(
     _with_retry("save_chat", _op)
 
 
-def list_chat(project_id: Any = None, session_id: Any = None, limit: int = 200) -> list[dict]:
+def list_chat(
+    project_id: Any = None,
+    session_id: Any = None,
+    limit: int = 200,
+    offset: int = 0,
+) -> list[dict]:
     if not enabled():
         return []
     try:
         with _Session() as db:
-            q = select(ChatMessage).order_by(ChatMessage.created_at).limit(limit)
+            q = select(ChatMessage).order_by(ChatMessage.created_at).offset(offset).limit(limit)
             if session_id:
                 q = q.where(ChatMessage.session_id == _uuid(session_id))
             elif project_id:
@@ -331,6 +342,34 @@ def list_chat(project_id: Any = None, session_id: Any = None, limit: int = 200) 
             ]
     except Exception as exc:
         warnings.warn(f"runlog.list_chat failed: {exc}")
+        return []
+
+
+def list_recent_chat(session_id: Any, limit: int = 12) -> list[dict]:
+    """Return the newest messages for an agent prompt in chronological order."""
+    if not enabled() or not session_id:
+        return []
+    try:
+        with _Session() as db:
+            q = (
+                select(ChatMessage)
+                .where(ChatMessage.session_id == _uuid(session_id))
+                .order_by(desc(ChatMessage.created_at), desc(ChatMessage.id))
+                .limit(max(1, limit))
+            )
+            rows = list(db.execute(q).scalars().all())
+            rows.reverse()
+            return [
+                {
+                    "role": row.role,
+                    "agent": row.agent,
+                    "text": row.text,
+                    "ts": row.created_at.isoformat() if row.created_at else None,
+                }
+                for row in rows
+            ]
+    except Exception as exc:
+        warnings.warn(f"runlog.list_recent_chat failed: {exc}")
         return []
 
 

@@ -48,6 +48,7 @@ automl_app.db-wal
 # ---- Logs ----
 *.log
 logs/
+websocket_conversation_log.json
 
 # ---- OS / editor ----
 .DS_Store

@@ -20,6 +20,7 @@ os.environ["CENTRAL_STORE_IN_MEMORY"] = "true"
 os.environ["MLFLOW_TRACKING_URI"] = str(_TMP / "mlruns")
 os.environ["UPLOAD_DIR"] = str(_TMP / "uploads")
 os.environ["LLM_PROVIDER"] = "local"
+os.environ["INTELLIGENT_MODE"] = "false"
 os.environ["ENABLE_OFFLINE_PAPER_BANK"] = "true"
 
 Path(os.environ["UPLOAD_DIR"]).mkdir(parents=True, exist_ok=True)
@@ -47,6 +48,46 @@ asyncio.run(_create_schema())
 import time  # noqa: E402
 
 import pytest  # noqa: E402
+
+
+def approve_project_brief_for_test(project_id, config):
+    from backend import runlog
+    from backend.agents.common import Requirements, parse_target_spec
+    from backend.project_planning import build_project_brief
+
+    metric_text = config.get("metric", "accuracy >= 0.85")
+    spec = parse_target_spec(metric_text)
+    req = Requirements(
+        goal=config["goal"],
+        target_column=config.get("target_column"),
+        task_type=config.get("task_type", "auto"),
+        metric_expr=metric_text,
+        metric=spec.metric,
+        target_value=spec.value,
+        direction=spec.direction,
+        max_rows=config.get("max_rows", 50_000),
+        dataset_source=config.get("dataset_source", "synthetic"),
+        dataset_path=config.get("dataset_path", ""),
+        dataset_query=config.get("dataset_query", ""),
+        max_iterations=config.get("max_iterations", 12),
+        feature_engineering_every_n=config.get("feature_engineering_every_n", 2),
+    )
+    req.confirm = True
+    req.meta.update(
+        {
+            "metric_explicit": True,
+            "source_explicit": True,
+            "target_explicit": bool(req.target_column),
+            "rows_explicit": True,
+        }
+    )
+    brief = build_project_brief(req)
+    runlog.remember(project_id, "project_brief", brief)
+    runlog.remember(
+        project_id,
+        "interview_state",
+        {"fields": req.to_dict(), "meta": req.meta, "awaiting": "confirm"},
+    )
 
 
 @pytest.fixture(autouse=True)

@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
 import pandas as pd
 
 from ml.dataset_acquisition.evaluate import (
@@ -243,7 +242,8 @@ def _write_sql(df: pd.DataFrame, path: Path, table_name: str) -> None:
     chunk = 500
     for start in range(0, n, chunk):
         end = min(start + chunk, n)
-        lines.append(f"INSERT INTO \"{table_name}\" ({', '.join(f'\"{c}\"' for c in df.columns)}) VALUES")
+        quoted_columns = ", ".join(f'"{c}"' for c in df.columns)
+        lines.append(f'INSERT INTO "{table_name}" ({quoted_columns}) VALUES')
         rows = []
         for _, row in df.iloc[start:end].iterrows():
             vals = ", ".join(sql_val(v) for v in row.tolist())

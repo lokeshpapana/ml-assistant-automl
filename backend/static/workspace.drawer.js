@@ -65,14 +65,34 @@ function drawerSend() {
   const text = (input.value || "").trim();
   if (!text) return;
   if (!sel.projectId) { toast("Select a project first.", "err"); return; }
+  setAgentThinking(true);
   const thread = drawerThread();
   thread.insertAdjacentHTML("beforeend", '<div class="msg u"><div class="bubble"></div></div>');
   thread.lastElementChild.firstElementChild.textContent = text;
   thread.scrollTop = thread.scrollHeight;
   input.value = "";
+  // Try WebSocket first, fall back to REST if unavailable
   if (!sendWS({ event: "chat", message: text, project_id: sel.projectId, session_id: sel.sessionId })) {
     thread.insertAdjacentHTML("beforeend",
-      '<div class="msg sys"><div class="sysline">Not connected yet — retrying…</div></div>');
+      '<div class="msg sys"><div class="sysline">WebSocket unavailable — trying REST fallback…</div></div>');
+    // Use REST fallback
+    fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: text, project_id: sel.projectId, session_id: sel.sessionId })
+    })
+    .then(res => res.json())
+    .then(data => {
+      if (data.text) {
+        drawerNote(data.text, data.agent || "interviewer");
+      }
+      setAgentThinking(false);
+    })
+    .catch(err => {
+      setAgentThinking(false);
+      thread.insertAdjacentHTML("beforeend",
+        '<div class="msg sys"><div class="sysline">Failed to send message: ' + esc(err.message) + "</div></div>");
+    });
   }
 }
 

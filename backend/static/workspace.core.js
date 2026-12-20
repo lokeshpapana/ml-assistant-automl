@@ -59,6 +59,98 @@ async function api(path, opts) {
 const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body || {}) });
 const del = (path) => api(path, { method: "DELETE" });
 
+let llmStatusBusy = false;
+let llmStatusDetailsQueued = false;
+function showLLMProviderDetails(status) {
+  const activeProvider = status.active_provider || status.provider || "unknown";
+  const activeModel = status.active_model || status.model;
+  const options = Array.isArray(status.provider_options) ? status.provider_options : [];
+  const rows = options.map((item) => {
+    const isActive = item.provider === activeProvider;
+    let readiness = item.configured ? "Configured" : "Needs setup";
+    if (item.provider === "ollama" && item.configured && item.reachable === false) readiness = "Configured · not reachable";
+    if (isActive) readiness += " · in use";
+    const missing = Array.isArray(item.missing) && item.missing.length
+      ? '<div class="provider-missing">Missing: ' + item.missing.map(esc).join(", ") + "</div>"
+      : "";
+    const model = item.model ? '<div class="provider-model">Model: ' + esc(item.model) + "</div>" : "";
+    return '<div class="provider-status-item"><div><strong>' + esc(titleCase(item.provider)) +
+      '</strong><span class="provider-readiness">' + esc(readiness) + "</span></div>" + model + missing + "</div>";
+  }).join("");
+  const body = '<p>Chat is currently using <strong>' + esc(titleCase(activeProvider)) +
+    (activeModel ? " · " + esc(activeModel) : "") + "</strong>.</p>" +
+    (rows ? '<div class="provider-status-list">' + rows + "</div>" : "") +
+    '<p>To use Cloudflare or Groq, add the listed values to <code>backend/.env</code>, set ' +
+    '<code>LLM_PROVIDER=cloudflare</code> or <code>LLM_PROVIDER=groq</code>, then restart the backend. ' +
+    "Provider credentials stay on the server and are never displayed here.</p>";
+  modal("AI provider setup", body, [{ label: "Close", kind: "pri", value: true }]);
+}
+
+async function refreshLLMStatus(showDetails = false) {
+  const badge = $("llmPill");
+  const label = $("llmPillT");
+  if (!badge) return;
+  if (llmStatusBusy) {
+    if (showDetails) llmStatusDetailsQueued = true;
+    return;
+  }
+  llmStatusBusy = true;
+  badge.setAttribute("aria-busy", "true");
+  try {
+    const status = await api("/llm/status?check_health=true");
+    if (showDetails || llmStatusDetailsQueued) showLLMProviderDetails(status);
+    llmStatusDetailsQueued = false;
+    const providers = Array.isArray(status.providers) ? status.providers : [];
+    const active = providers.find((item) => item.provider === status.active_provider);
+    const reachable = active && active.reachable === true
+      ? active
+      : providers.find((item) => item.reachable === true && item.provider !== "local");
+    const configured = providers.filter((item) => item.configured);
+    let state, text, detail;
+    const offlineActive = status.active_provider === "local" || status.provider === "local";
+    if (offlineActive) {
+      state = "warn";
+      text = "AI · Offline";
+      detail = "Only the deterministic offline placeholder is active; it cannot generate language-model responses.";
+    } else if (reachable) {
+      const fallbackActive = reachable.provider !== status.provider && status.active_provider === reachable.provider;
+      const fallbackReady = reachable.provider !== status.provider && !fallbackActive;
+      state = "ok";
+      text = "AI · " + titleCase(reachable.provider) + (fallbackActive ? " fallback" : fallbackReady ? " ready" : "");
+      detail = "Provider: " + reachable.provider + (reachable.model ? " · " + reachable.model : "");
+      detail += reachable.streaming ? ". Response streaming supported." : ". Response streaming unavailable.";
+      if (fallbackActive) detail += " A configured fallback is active.";
+      else if (fallbackReady) detail += " The primary is unavailable; this configured fallback is ready.";
+    } else if (configured.length) {
+      state = "bad";
+      text = "AI · Not ready";
+      detail = "Configured provider found, but no configured model passed its health check.";
+    } else {
+      state = "bad";
+      text = "AI · Setup needed";
+      detail = "Add Cloudflare or Groq free-tier credentials/model, or start local Ollama.";
+    }
+    if (status.last_error) detail += " Last issue: " + status.last_error + ".";
+    badge.className = "pill llm-pill " + state;
+    badge.title = detail + " Click to view provider setup.";
+    badge.setAttribute("aria-label", "LLM provider status: " + detail);
+    if (label) label.textContent = text;
+  } catch (error) {
+    badge.className = "pill llm-pill bad";
+    badge.title = "Could not read provider status. " + (error.message || "API unavailable") + ". Click to retry.";
+    badge.setAttribute("aria-label", badge.title);
+    if (label) label.textContent = "AI · Status unavailable";
+    if (showDetails || llmStatusDetailsQueued) {
+      modal("AI provider setup", "<p>Could not read provider status. " + esc(error.message || "The backend is unavailable") +
+        ". Try again after the backend is running.</p>", [{ label: "Close", kind: "pri", value: true }]);
+    }
+    llmStatusDetailsQueued = false;
+  } finally {
+    llmStatusBusy = false;
+    badge.setAttribute("aria-busy", "false");
+  }
+}
+
 function downloadText(name, text, mime) {
   const blob = new Blob([text], { type: mime || "text/plain;charset=utf-8" });
   const a = document.createElement("a");
@@ -574,6 +666,21 @@ function confusionMatrix(cm) {
     <span>rows = actual · columns = predicted</span></div>`;
 }
 
+function errorExamplesTable(examples) {
+  if (!examples || !examples.length) return "";
+  return '<div class="card flush"><div class="tbl-scroll"><table class="tbl">' +
+    "<thead><tr><th>Row</th><th>Actual</th><th>Predicted</th><th>Absolute error</th><th>Features</th></tr></thead><tbody>" +
+    examples.map((item) => {
+      const features = Object.entries(item.features || {})
+        .map((entry) => entry[0] + "=" + entry[1]).join(" · ");
+      return "<tr><td>" + esc(nf(item.row)) + "</td>" +
+        '<td class="num">' + esc(item.actual) + "</td>" +
+        '<td class="num">' + esc(item.predicted) + "</td>" +
+        '<td class="num">' + esc(item.abs_residual === undefined ? "—" : num(item.abs_residual)) + "</td>" +
+        '<td class="hint">' + esc(features || "—") + "</td></tr>";
+    }).join("") + "</tbody></table></div></div>";
+}
+
 /* --------------------------------------------------------------- websocket */
 
 function connectWS() {
@@ -602,15 +709,41 @@ const mine = (ev) => !!(sel.projectId && ev && ev.project_id === sel.projectId);
 function onEvent(m) {
   if (m.type === "snapshot") { applySnapshot(m.data); return; }
   if (m.type === "ack") {
+    if (m.status === "error") setAgentThinking(false);
     if (m.status === "busy") toast("A run is already in progress.", "err");
     if (m.status === "error") toast("Rejected: " + (m.detail || "invalid context"), "err");
     if (m.snapshot) applySnapshot(m.snapshot);
     return;
   }
+  if (m.type === "chat_progress") {
+    setAgentThinking(true, m.text || "workspace agent working…");
+    return;
+  }
+  if (m.type === "chat_delta") {
+    window.chatStreamText = (window.chatStreamText || "") + String(m.text || "");
+    if (!window.chatStreamNode) {
+      window.chatStreamNode = addMsg("agent", "", "assistant");
+    }
+    const body = window.chatStreamNode && window.chatStreamNode.querySelector(".txt");
+    if (body) body.innerHTML = richText(window.chatStreamText);
+    scrollChat();
+    setAgentThinking(true, "Writing response…");
+    return;
+  }
   if (m.type === "chat_response") {
+    setAgentThinking(false);
     const card = (m.dataset && m.dataset.columns && m.dataset.columns.length)
       ? datasetFactsCard(m.dataset) : "";
-    const node = addMsg("agent", m.text, "interviewer", card);
+    let node = window.chatStreamNode;
+    if (node) {
+      const body = node.querySelector(".txt");
+      if (body) body.innerHTML = richText(m.text);
+      if (card) node.querySelector(".bubble")?.insertAdjacentHTML("beforeend", card);
+    } else {
+      node = addMsg("agent", m.text, m.agent || "interviewer", card);
+    }
+    window.chatStreamNode = null;
+    window.chatStreamText = "";
     if (node) {
       // Label how the reply was produced so a deterministic fallback is never
       // mistaken for an LLM answer, and surface provider failures honestly.
@@ -627,12 +760,13 @@ function onEvent(m) {
         node.appendChild(sys);
       }
     }
-    drawerNote(m.text, "interviewer");
+    drawerNote(m.text, m.agent || "assistant");
     suggestFor(m.text);
     return;
   }
   if (m.type === "agent_message") {
     if (mine(m)) {
+      setAgentThinking(false);
       noteEvent(m);
       addMsg("agent", m.text, m.agent);
       drawerNote(m.text, m.agent);
@@ -954,6 +1088,29 @@ async function newProjectDialog() {
 
 /* ------------------------------------------------- project command centre */
 
+function projectEvaluationCard(report) {
+  if (!report || report.status === "not_evaluated") {
+    return '<div class="card"><p class="muted" style="margin:0">The evaluator checks project readiness and the latest experiment, then saves its evidence-based findings here. It never changes data or starts training automatically.</p></div>';
+  }
+  const findings = (report.findings || []).map((item) =>
+    "<li><strong>" + esc(item.title || "Finding") + ":</strong> " + esc(item.detail || "") + "</li>"
+  ).join("");
+  const suggestions = (report.suggestions || []).map((item) => "<li>" + esc(item) + "</li>").join("");
+  const questions = (report.questions || []).map((item) => "<li>" + esc(item) + "</li>").join("");
+  return '<div class="card">' +
+    '<div class="row" style="align-items:center;gap:var(--s3)"><strong>' + esc(titleCase(report.status)) +
+    '</strong><span class="sp"></span><span class="muted">Evaluated ' + esc(ago(report.evaluated_at)) + "</span></div>" +
+    '<p style="margin:var(--s3) 0">' + esc(report.summary || "") + "</p>" +
+    (findings ? '<ul class="speclist">' + findings + "</ul>" : "") +
+    (suggestions ? "<p><strong>Suggestions</strong></p><ul>" + suggestions + "</ul>" : "") +
+    (questions ? "<p><strong>Questions</strong></p><ul>" + questions + "</ul>" : "") +
+    (report.autonomy_note
+      ? '<p class="muted" style="margin-bottom:0">' + esc(report.autonomy_note) + "</p>"
+      : "") +
+    '<div class="btnrow" style="margin-top:var(--s3)"><a class="btn ghost sm" href="#/projects/' +
+    esc(sel.projectId) + '/chat">Discuss findings</a></div></div>';
+}
+
 PAGES.home = function () {
   const host = $("homeBody");
   $("homeName").textContent = sel.project ? sel.project.name : "—";
@@ -964,9 +1121,11 @@ PAGES.home = function () {
 
   (async () => {
     if (sel.projectId !== sel.project.id && !sel.projectId) return;
-    let ctx = null, runs = [];
+    let ctx = null, runs = [], brief = {}, evaluation = null;
     try { ctx = cache.ctx = await api("/projects/" + sel.projectId + "/context"); } catch (e) {}
     try { runs = (await api("/runs?project_id=" + sel.projectId + "&limit=50")).runs || []; } catch (e) {}
+    try { brief = await api("/projects/" + sel.projectId + "/brief"); } catch (e) {}
+    try { evaluation = await api("/projects/" + sel.projectId + "/evaluation"); } catch (e) {}
     const ds = (ctx && ctx.dataset) || {};
     const best = ctx && ctx.best_model;
     const live = currentDataset();
@@ -992,6 +1151,26 @@ PAGES.home = function () {
     const decisions = (ctx && ctx.decisions) || [];
     host.innerHTML = `
       <div class="sect"><div class="kpis">${cardHtml}</div></div>
+      <div class="sect">
+        ${sectHead("Project readiness",
+          '<a class="btn sm" href="/projects/' + esc(sel.projectId) + '/export.zip" download><i aria-hidden="true">↓</i> Export project ZIP</a>')}
+        <div class="card">
+          <div class="row" style="align-items:center;gap:var(--s3)">
+            <strong>${brief.can_start ? "Brief approved" : brief.ready ? "Ready for your review" : "Discovery in progress"}</strong>
+            <span class="sp"></span>
+            <a class="btn pri sm" href="#/projects/${esc(sel.projectId)}/chat">${brief.can_start ? "Discuss project" : "Continue discussion"}</a>
+          </div>
+          ${brief.missing && brief.missing.length
+            ? '<p class="muted" style="margin:var(--s3) 0 0">Still needed: ' +
+              brief.missing.map((item) => esc(item)).join(" · ") + "</p>"
+            : '<p class="muted" style="margin:var(--s3) 0 0">Your project data, discussion, reports, and available run artifacts can be downloaded together as a ZIP.</p>'}
+        </div>
+      </div>
+      <div class="sect">
+        ${sectHead("Project evaluator",
+          '<button class="btn pri sm" type="button" data-evaluate-project>Evaluate now</button>')}
+        ${projectEvaluationCard(evaluation)}
+      </div>
       <div class="sect">
         ${sectHead("Recent experiments",
           '<a class="btn ghost sm" href="#/projects/' + esc(sel.projectId) + '/experiments">All experiments</a>')}
@@ -1033,5 +1212,19 @@ PAGES.home = function () {
     });
     const g = el('[data-go="lab"]', host);
     if (g) g.onclick = () => { location.hash = "#/projects/" + sel.projectId + "/lab"; };
+    const evaluateButton = el("[data-evaluate-project]", host);
+    if (evaluateButton) evaluateButton.onclick = async () => {
+      evaluateButton.disabled = true;
+      evaluateButton.textContent = "Evaluating…";
+      try {
+        await post("/projects/" + encodeURIComponent(sel.projectId) + "/evaluate");
+        toast("Project evaluation saved.", "ok");
+        PAGES.home();
+      } catch (e) {
+        evaluateButton.disabled = false;
+        evaluateButton.textContent = "Evaluate now";
+        toast("Project evaluation failed: " + e.message, "err");
+      }
+    };
   })();
 };

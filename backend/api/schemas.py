@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +17,33 @@ class ProjectCreate(ProjectBase):
 class ProjectUpdate(BaseModel):
     name: str | None = Field(None, min_length=1, max_length=255)
     description: str | None = None
+
+
+class ProjectBriefUpdate(BaseModel):
+    """Fields the workspace agent gathers before proposing an AutoML run."""
+
+    goal: str | None = Field(None, max_length=2000)
+    task_type: Literal["auto", "classification", "regression"] | None = None
+    dataset_source: Literal["synthetic", "upload", "local", "openml", "kaggle", "existing"] | None = None
+    dataset_path: str | None = None
+    dataset_query: str | None = None
+    target_column: str | None = None
+    target_selection: Literal["user-selected", "auto-detect", "inferred"] | None = None
+    metric: str | None = Field(
+        None,
+        max_length=120,
+        description="Metric with an optional threshold, such as accuracy >= 0.90 or RMSE <= 1.2; use auto if the user approves automatic selection.",
+    )
+    target_value: float | None = None
+    direction: Literal["maximize", "minimize"] | None = None
+    max_rows: int | None = Field(None, ge=100, le=5_000_000)
+    max_iterations: int | None = Field(None, ge=1, le=100)
+    feature_engineering_every_n: int | None = Field(None, ge=1, le=100)
+    model_hint: str | None = None
+
+
+class ProjectBriefApproval(BaseModel):
+    revision: int = Field(..., ge=1)
 
 
 class ProjectResponse(ProjectBase):

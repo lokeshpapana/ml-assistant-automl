@@ -93,6 +93,7 @@ _SOURCE_KEYWORDS = {
     "upload": ["upload", "file", "csv", "my file", "local"],
     "openml": ["openml", "search", "find", "fetch", "dataset online"],
     "kaggle": ["kaggle"],
+    "existing": ["existing", "loaded", "current dataset"],
 }
 
 
@@ -150,12 +151,12 @@ class InterviewerAgent:
         req = self.requirements
         if not req.goal:
             return "What ML task would you like to build? Describe your topic and goal (e.g. 'predict customer churn')."
-        if not req.metric_expr:
+        if not req.meta.get("metric_explicit"):
             return (
                 "What target metric and value should I train towards? "
                 "Examples: 'accuracy >= 0.90', 'f1 >= 0.85', 'RMSE <= 1.2' (or type 'auto')."
             )
-        if req.dataset_source == "":
+        if not req.meta.get("source_explicit") and not self.dataset_context.get("available"):
             return (
                 "Where should I get the dataset? Choose one: 'upload' (I upload a file), "
                 "'openml' (search a dataset), 'kaggle' (needs credentials), or 'synthetic' (generate a demo dataset)."
@@ -172,7 +173,11 @@ class InterviewerAgent:
                 "How many rows should I cap the dataset at? "
                 "Examples: '10k rows', '50000 rows', or 'auto' for the 50,000 default."
             )
-        if self.awaiting == "target_column" and req.target_column is None:
+        if (
+            self.awaiting == "target_column"
+            and req.target_column is None
+            and not req.meta.get("target_explicit")
+        ):
             return (
                 "Which column should I predict? Reply with the column name, "
                 "or 'auto' and I'll detect it from the data."
@@ -209,7 +214,7 @@ class InterviewerAgent:
                 req.max_iterations = iters
         except (TypeError, ValueError):
             pass
-        req.confirm = True
+        req.confirm = False
         self.apply_defaults()
         return self.confirm_summary()
 
@@ -247,9 +252,15 @@ class InterviewerAgent:
             return "Stopping current run.", False
 
         if lower in _AFFIRMATIVES:
+            self._skip_filled_stages()
+            if self.awaiting != "confirm":
+                req.confirm = False
+                return self.next_question(), False
             req.confirm = True
             self.apply_defaults()
             return self.confirm_summary(), True
+
+        req.confirm = False
 
         # Absorb indirect signals from free text before stage handling, so one
         # message like "predict churn at 90% accuracy from my csv, 10k rows"
@@ -266,6 +277,7 @@ class InterviewerAgent:
         elif self.awaiting == "metric":
             if lower in {"auto", "automatic", "best"}:
                 self._apply_metric("")
+                req.meta["metric_explicit"] = True
             elif not req.meta.pop("_fresh_metric", False):
                 # _absorb_signals already set a proper spec; don't clobber it
                 # with a raw-text parse.
@@ -286,6 +298,7 @@ class InterviewerAgent:
         elif self.awaiting == "target_column":
             if lower in {"auto", "don't know", "dont know", "none", "n/a"} or not text:
                 req.target_column = None
+                req.meta["target_explicit"] = True
                 self.awaiting = "confirm"
             elif _ROWS_RE.search(text) and not req.meta.get("target_explicit"):
                 # Rows answer arrived one stage late — it was already absorbed
@@ -431,10 +444,12 @@ class InterviewerAgent:
         order = ["goal", "metric", "source", "rows", "target_column", "confirm"]
         filled = {
             "goal": bool(req.goal),
-            "metric": bool(req.metric_expr),
-            "source": req.dataset_source != "",
+            "metric": bool(req.meta.get("metric_explicit")),
+            "source": bool(req.meta.get("source_explicit") or self.dataset_context.get("available")),
             "rows": bool(req.meta.get("rows_explicit")),
-            "target_column": req.target_column is not None,
+            "target_column": bool(
+                req.target_column or req.meta.get("target_explicit") or req.meta.get("target_inferred")
+            ),
         }
         while self.awaiting in filled and filled[self.awaiting]:
             if self.awaiting == "metric":
@@ -472,12 +487,12 @@ class InterviewerAgent:
         # the dataset?" as if no data existed.
         prov = ctx.get("provenance") or {}
         src = str(prov.get("source") or "").strip().lower()
-        if src and not req.meta.get("source_explicit"):
-            req.dataset_source = src
+        if not req.meta.get("source_explicit"):
+            req.dataset_source = src or "existing"
             if prov.get("path"):
                 req.dataset_path = str(prov["path"])
             req.meta["source_explicit"] = True
-            notes.append(f"using the loaded {src} data")
+            notes.append(f"using the loaded {src or 'existing'} data")
 
         # Target column: prefer the project's remembered target, else the first
         # explicit target/label-like column. Never silently invent one.
@@ -566,13 +581,15 @@ class InterviewerAgent:
         return (
             f"Requirements confirmed:\n"
             f"  • Goal: {req.goal or '(auto)'}\n"
+            f"  • Task: {req.task_type}\n"
+            f"  • Target column: {req.target_column or 'auto-detect'}\n"
             f"  • Target: {metric_desc}\n"
             f"  • Dataset: {req.dataset_source}"
             f"{f' ({req.dataset_path})' if req.dataset_path else ''}"
             f"{f' query={req.dataset_query}' if req.dataset_query else ''}\n"
             f"  • Max rows: {req.max_rows:,}\n"
             f"  • Max iterations: {req.max_iterations}\n"
-            f"Starting the AutoML engine now."
+            f"Reply 'start' to approve this brief and launch the run."
         )
 
     def _apply_metric(self, text: str) -> None:
@@ -593,7 +610,16 @@ class InterviewerAgent:
 
     def is_confirmed(self) -> bool:
         self.apply_defaults()
-        return bool(self.requirements.confirm and self.requirements.goal)
+        req = self.requirements
+        meta = req.meta or {}
+        return bool(
+            req.confirm
+            and req.goal.strip()
+            and meta.get("metric_explicit")
+            and (meta.get("source_explicit") or self.dataset_context.get("available"))
+            and (req.target_column or meta.get("target_explicit") or meta.get("target_inferred"))
+            and meta.get("rows_explicit")
+        )
 
     # ------------------------------------------------------- structured actions
 

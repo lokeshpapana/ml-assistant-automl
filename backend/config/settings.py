@@ -1,12 +1,13 @@
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic import Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(Path(__file__).parent.parent / ".env"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
@@ -68,17 +69,100 @@ class Settings(BaseSettings):
         default="interactive_automl", alias="MLFLOW_EXPERIMENT_NAME"
     )
 
-    # LLM provider: "local" (no keys needed), "openai", "anthropic", "gemini"
-    llm_provider: str = Field(default="local", alias="LLM_PROVIDER")
-    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
-    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
-    anthropic_api_key: str = Field(default="", alias="ANTHROPIC_API_KEY")
-    anthropic_model: str = Field(default="claude-3-5-haiku-latest", alias="ANTHROPIC_MODEL")
-    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
-    # Gemini model. NOTE: gemini-2.0-flash / gemini-2.5-flash are retired for new
-    # users (404) and newer models can be capacity-limited (503). Known-working:
-    # gemini-3.5-flash, gemini-3.6-flash, gemini-3-flash-preview, gemini-3.1-flash-lite.
-    gemini_model: str = Field(default="gemini-3.5-flash", alias="GEMINI_MODEL")
+    # Free cloud inference or local inference. Model IDs stay operator-configured because
+    # each provider's current free-tier catalog and quota can change.
+    llm_provider: str = Field(default="cloudflare", alias="LLM_PROVIDER")
+    llm_fallback_provider: str = Field(default="ollama", alias="LLM_FALLBACK_PROVIDER")
+    cloudflare_account_id: str = Field(default="", alias="CLOUDFLARE_ACCOUNT_ID")
+    cloudflare_api_token: str = Field(default="", alias="CLOUDFLARE_API_TOKEN")
+    cloudflare_model: str = Field(default="", alias="CLOUDFLARE_MODEL")
+    groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
+    groq_model: str = Field(default="", alias="GROQ_MODEL")
+    ollama_base_url: str = Field(
+        default="http://127.0.0.1:11436",
+        validation_alias=AliasChoices("LOCAL_LLM_BASE_URL", "OLLAMA_BASE_URL"),
+    )
+    ollama_model: str = Field(
+        default="llama3.2:3b",
+        validation_alias=AliasChoices("LOCAL_LLM_MODEL", "OLLAMA_MODEL"),
+    )
+    llm_timeout_seconds: float = Field(default=25.0, alias="LLM_TIMEOUT")
+    llm_max_retries: int = Field(default=1, alias="LLM_MAX_RETRIES")
+    llm_retry_max_wait_seconds: float = Field(default=2.0, alias="LLM_RETRY_MAX_WAIT_SECONDS")
+    llm_temperature: float = Field(default=0.2, alias="LLM_TEMPERATURE")
+    llm_max_output_tokens: int = Field(default=512, alias="LLM_MAX_TOKENS")
+    llm_streaming: bool = Field(default=True, alias="LLM_STREAMING")
+    llm_max_input_chars: int = Field(default=8_000, alias="LLM_MAX_INPUT_CHARS")
+    llm_rate_limit_requests: int = Field(default=12, alias="LLM_RATE_LIMIT_REQUESTS")
+    llm_rate_limit_window_seconds: int = Field(default=60, alias="LLM_RATE_LIMIT_WINDOW_SECONDS")
+    llm_rate_limit_daily: int = Field(default=100, alias="LLM_RATE_LIMIT_DAILY")
+
+    @field_validator("llm_provider")
+    @classmethod
+    def normalize_llm_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"cloudflare", "groq", "ollama", "local"}:
+            raise ValueError("LLM_PROVIDER must be cloudflare, groq, ollama, or local")
+        return value
+
+    @field_validator("llm_fallback_provider")
+    @classmethod
+    def normalize_llm_fallback_provider(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"cloudflare", "groq", "ollama", "local", "none"}:
+            raise ValueError("LLM_FALLBACK_PROVIDER must be cloudflare, groq, ollama, local, or none")
+        return value
+
+    @field_validator("llm_timeout_seconds")
+    @classmethod
+    def valid_llm_timeout(cls, value: float) -> float:
+        if value <= 0 or value > 180:
+            raise ValueError("LLM_TIMEOUT must be between 0 and 180 seconds")
+        return value
+
+    @field_validator("llm_max_retries")
+    @classmethod
+    def valid_llm_retries(cls, value: int) -> int:
+        if value < 0 or value > 3:
+            raise ValueError("LLM_MAX_RETRIES must be between 0 and 3")
+        return value
+
+    @field_validator("llm_retry_max_wait_seconds")
+    @classmethod
+    def valid_llm_retry_wait(cls, value: float) -> float:
+        if value < 0 or value > 10:
+            raise ValueError("LLM_RETRY_MAX_WAIT_SECONDS must be between 0 and 10 seconds")
+        return value
+
+    @field_validator("llm_max_output_tokens")
+    @classmethod
+    def valid_llm_output_tokens(cls, value: int) -> int:
+        if value < 1 or value > 8192:
+            raise ValueError("LLM_MAX_TOKENS must be between 1 and 8192")
+        return value
+
+    @field_validator("llm_temperature")
+    @classmethod
+    def valid_llm_temperature(cls, value: float) -> float:
+        if value < 0 or value > 2:
+            raise ValueError("LLM_TEMPERATURE must be between 0 and 2")
+        return value
+
+    @field_validator("llm_max_input_chars")
+    @classmethod
+    def valid_llm_input_limit(cls, value: int) -> int:
+        if value < 1 or value > 50_000:
+            raise ValueError("LLM_MAX_INPUT_CHARS must be between 1 and 50000")
+        return value
+
+    @field_validator(
+        "llm_rate_limit_requests", "llm_rate_limit_window_seconds", "llm_rate_limit_daily"
+    )
+    @classmethod
+    def valid_llm_rate_limit(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("LLM rate-limit values must be at least 1")
+        return value
 
     # Paper research & knowledge retrieval (HTTP-based, no MCP daemon required)
     semantic_scholar_api_key: str = Field(default="", alias="SEMANTIC_SCHOLAR_API_KEY")
@@ -99,6 +183,9 @@ class Settings(BaseSettings):
     )
     automl_test_size: float = Field(default=0.2, alias="AUTOML_TEST_SIZE")
     automl_model_time_budget: int = Field(default=45, alias="AUTOML_MODEL_TIME_BUDGET")
+
+    # Intelligent Mode: Use AI reasoning instead of rule-based logic
+    intelligent_mode: bool = Field(default=False, alias="INTELLIGENT_MODE")
 
     # Kaggle connector (optional; only used when credentials supplied)
     kaggle_username: str = Field(default="", alias="KAGGLE_USERNAME")

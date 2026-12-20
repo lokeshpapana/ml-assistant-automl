@@ -3,19 +3,34 @@
    ========================================================================== */
 
 const AGENTS = {
+  assistant: "Workspace Agent",
   interviewer: "Interviewer", "data_fetcher": "Data agent", "data-fetcher": "Data agent",
   researcher: "Researcher", research: "Researcher",
-  trainer: "Trainer", orchestrator: "Orchestrator",
+  trainer: "Trainer", orchestrator: "Orchestrator", project_evaluator: "Project evaluator",
 };
 
 function scrollChat() {
-  const w = el(".chatwrap");
-  if (w && w.scrollHeight > w.clientHeight) w.scrollTop = w.scrollHeight;
+  const scroll = $("chatScroll");
+  if (!scroll) return;
+  requestAnimationFrame(() => { scroll.scrollTop = scroll.scrollHeight; });
+}
+
+function setAgentThinking(active, label) {
+  const fallback = "workspace agent working…";
+  ["chatTyping", "drawerChatTyping"].forEach((id) => {
+    const node = $(id);
+    if (!node) return;
+    node.classList.toggle("on", !!active);
+    const text = node.querySelector(".typing-label");
+    if (text) text.textContent = active && label ? label : fallback;
+    else if (active && label) node.textContent = label;
+  });
 }
 
 /** Light, safe formatting for agent prose. Never renders raw JSON. */
 function richText(text) {
   const inline = (s) => esc(s)
+    .replace(/\[([^\]]+)\]\((#[/]projects\/[^)\s]+|\/(?:projects|automl)\/[^)\s]+)\)/g, '<a href="$2">$1</a>')
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/`([^`]+)`/g, "<code>$1</code>");
   let out = "", list = false;
@@ -31,6 +46,35 @@ function richText(text) {
   });
   if (list) out += "</ul>";
   return out || "<p></p>";
+}
+
+function legacyAgentText(text) {
+  const original = String(text || "");
+  let candidate = original.trim().replace(/^```(?:json)?\s*|\s*```$/gi, "");
+  let rawAction = false;
+  try {
+    const parsed = JSON.parse(candidate);
+    rawAction = !!(parsed && typeof parsed === "object" &&
+        (parsed.name || parsed.tool || parsed.operation_id) &&
+        ("arguments" in parsed || "parameters" in parsed || "args" in parsed));
+  } catch (_) { /* normal chat prose */ }
+  if (!rawAction && (candidate.startsWith("{") || original.trim().startsWith("```"))) {
+    rawAction = /["'](?:name|tool|operation_id)["']\s*:\s*["'][a-z][a-z0-9_.-]{1,80}["']/i.test(candidate) &&
+      /["'](?:arguments|parameters|args)["']\s*:/.test(candidate);
+  }
+  const oldConfirmation = /details are\s+`?\s*\{\s*["'](?:target|project_id|session_id)["']/.test(original);
+  if (rawAction || oldConfirmation) {
+    const ready = original.match(/(?:I['’]m ready to)\s+([^.]+)\./i);
+    if (oldConfirmation && ready) {
+      return "I’m ready to " + ready[1] + ". The internal request details are hidden. Reply **confirm** to proceed, or **cancel** to leave everything unchanged.";
+    }
+    return "An earlier reply contained an unreadable workspace action, so it was not applied. That raw request is hidden here.";
+  }
+  if (original.trim().length >= 40 &&
+      (/\.{3}\s*$/.test(original.trim()) || !/[.!?…`:]\s*$/.test(original.trim()))) {
+    return original + "\n\n(That older reply was cut off by the previous response limit.)";
+  }
+  return original;
 }
 
 function addMsg(who, text, agent, cardHTML) {
@@ -225,7 +269,7 @@ PAGES.chat = async function () {
       $("chatHero").style.display = "none";
       msgs.forEach((m) => {
         if (m.role === "user") addMsg("user", m.text);
-        else if (m.role === "agent") addMsg("agent", m.text, m.agent || "interviewer");
+        else if (m.role === "agent") addMsg("agent", legacyAgentText(m.text), m.agent || "interviewer");
         else addMsg("sys", m.text);
       });
     }
@@ -271,13 +315,43 @@ function sendWS(obj) {
   return false;
 }
 
+/** Send chat message via REST API when WebSocket is unavailable */
+async function sendRESTChat(message, projectId, sessionId) {
+  try {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message, project_id: projectId, session_id: sessionId })
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}: ${response.statusText}`);
+    }
+    const data = await response.json();
+    if (data.text) {
+      addMsg("agent", data.text, data.agent || "interviewer");
+    }
+    return true;
+  } catch (e) {
+    console.error("REST chat error:", e);
+    addMsg("sys", "Failed to send message: " + e.message);
+    return false;
+  } finally {
+    setAgentThinking(false);
+  }
+}
+
 function chatSend(text) {
   const t = String(text || "").trim();
   if (!t) return;
   if (!sel.projectId) { toast("Select a project first.", "err"); return; }
+  window.chatStreamNode = null;
+  window.chatStreamText = "";
   addMsg("user", t);
+  setAgentThinking(true);
+  // Try WebSocket first, fall back to REST if unavailable
   if (!sendWS({ event: "chat", message: t, project_id: sel.projectId, session_id: sel.sessionId })) {
-    addMsg("sys", "Not connected yet — retrying…");
+    addMsg("sys", "WebSocket unavailable — trying REST fallback…");
+    sendRESTChat(t, sel.projectId, sel.sessionId);
   }
   $("chatInput").value = "";
   autoGrow();
@@ -292,6 +366,17 @@ function autoGrow() {
 /** Start a campaign over the WebSocket, using only keys the backend accepts. */
 async function startRun() {
   if (!sel.projectId) { toast("Select a project first.", "err"); return; }
+  try {
+    const brief = await api("/projects/" + encodeURIComponent(sel.projectId) + "/brief");
+    if (!brief.can_start) {
+      toast("Discuss and confirm the project brief before starting.", "warn");
+      location.hash = "#/projects/" + sel.projectId + "/chat";
+      return;
+    }
+  } catch (e) {
+    toast("Could not verify project readiness: " + e.message, "err");
+    return;
+  }
   const cfg = {};
   if (runCfg.goal) cfg.goal = runCfg.goal;
   if (runCfg.metric) cfg.metric = runCfg.metric;
@@ -364,7 +449,7 @@ async function uploadDialog() {
     <p>Upload a CSV or similar file. It is registered to this project and staged for the next run.</p>
     <div class="field">
       <label class="lbl" for="upFile">File</label>
-      <input class="inp" id="upFile" type="file" accept=".csv,.tsv,.txt,.parquet,.json" />
+      <input class="inp" id="upFile" type="file" accept=".csv,.parquet,.pq,.xlsx,.xls,.json" />
       <div class="help">Staging a file tells the data agent to use it instead of generating data.</div>
     </div>`, [
     { label: "Cancel", kind: "ghost", value: null },
@@ -376,9 +461,13 @@ async function uploadDialog() {
   const fd = new FormData();
   fd.append("file", f);
   try {
-    await api("/automl/upload", { method: "POST", body: fd, headers: {} });
+    const dataset = await api("/datasets?project_id=" + encodeURIComponent(sel.projectId), {
+      method: "POST", body: fd, headers: {},
+    });
+    await post("/datasets/" + encodeURIComponent(dataset.id) + "/stage?project_id=" +
+      encodeURIComponent(sel.projectId), {});
     setCfg("dataset_source", "upload");
-    toast("File staged for the data agent.", "ok", f.name);
+    toast("Dataset added and staged for this project.", "ok", f.name);
     if (sel.page === "data") PAGES.data();
   } catch (e) {
     toast("Upload failed: " + e.message, "err");
@@ -493,11 +582,17 @@ PAGES.dataset = async function () {
   $("dsTabs").innerHTML = "";
   host.innerHTML = skeleton(4, "Preparing dataset…");
 
-  let preview = null, record = null, runs = [], details = null;
-  try { preview = await api("/automl/dataset-preview?limit=50"); } catch (e) {}
+  let preview = null, record = null, runs = [], details = null, previewError = "";
+  try {
+    if (id && id !== "live") {
+      record = await api("/datasets/" + encodeURIComponent(id));
+      preview = await api("/datasets/" + encodeURIComponent(id) + "/preview?limit=50");
+    } else {
+      preview = await api("/automl/dataset-preview?limit=50");
+    }
+  } catch (e) { previewError = e.message; }
   try { details = await api("/automl/dataset-details?project_id=" + encodeURIComponent(sel.projectId)); } catch (e) {}
   try { runs = (await api("/runs?project_id=" + sel.projectId + "&limit=50")).runs || []; } catch (e) {}
-  if (id && id !== "live") { try { record = await api("/datasets/" + id); } catch (e) { record = null; } }
   await loadProjectContext();
 
   const colStats = (details && details.stats) || {};
@@ -548,8 +643,9 @@ PAGES.dataset = async function () {
     ["overview", "Overview"], ["preview", "Preview"], ["columns", "Columns"],
     ["quality", "Quality"], ["stats", "Statistics"], ["versions", "Versions"],
   ];
-  $("dsTabs").innerHTML = TABS.map((t, i) =>
-    '<button class="tab' + (i === 0 ? " on" : "") + '" data-tab="' + t[0] + '" type="button" role="tab">' + esc(t[1]) + "</button>").join("");
+  const activeTab = "preview";
+  $("dsTabs").innerHTML = TABS.map((t) =>
+    '<button class="tab' + (t[0] === activeTab ? " on" : "") + '" data-tab="' + t[0] + '" type="button" role="tab">' + esc(t[1]) + "</button>").join("");
 
   const dtypes = meta.dtypes || {};
   const rowCount = meta.rows !== undefined ? meta.rows : record && record.row_count;
@@ -603,17 +699,19 @@ PAGES.dataset = async function () {
       "detection and leakage analysis are not computed by the current backend, so they are not shown here. " +
       "Nothing is estimated.</p></div></details>",
 
-    preview: (preview && preview.rows && preview.rows.length)
+    preview: previewError
+      ? errorState("Could not load dataset preview", previewError)
+      : (preview && preview.preview && preview.preview.length)
       ? '<div class="card flush"><div class="tbl-scroll"><table class="tbl"><thead><tr>' +
         (preview.columns || []).map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>" +
-        preview.rows.map((r) => "<tr>" + (preview.columns || []).map((c) => {
+        preview.preview.map((r) => "<tr>" + (preview.columns || []).map((c) => {
           const v = r[c];
           const isNum = typeof v === "number";
           return '<td class="' + (isNum ? "num" : "") + '">' +
             esc(v === null || v === undefined ? "—" : String(v).slice(0, 60)) + "</td>";
         }).join("") + "</tr>").join("") +
         "</tbody></table></div></div>" +
-        '<p class="hint" style="margin-top:var(--s3)">Showing ' + esc(nf(preview.rows.length)) + " of " +
+        '<p class="hint" style="margin-top:var(--s3)">Showing ' + esc(nf(preview.preview.length)) + " of " +
         esc(nf(preview.rows)) + " rows. The backend caps previews at 100.</p>"
       : emptyState("▤", "No preview available", "The backend returned no rows for this dataset."),
 
@@ -694,7 +792,7 @@ PAGES.dataset = async function () {
   };
 
   host.innerHTML = TABS.map((t) =>
-    '<div class="tabpane' + (t[0] === "overview" ? " on" : "") + '" data-pane="' + t[0] + '">' + panes[t[0]] + "</div>").join("");
+    '<div class="tabpane' + (t[0] === activeTab ? " on" : "") + '" data-pane="' + t[0] + '">' + panes[t[0]] + "</div>").join("");
   els("[data-tab]", $("dsTabs")).forEach((b) => {
     b.onclick = () => {
       els("[data-tab]", $("dsTabs")).forEach((x) => x.classList.toggle("on", x === b));

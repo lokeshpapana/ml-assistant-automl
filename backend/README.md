@@ -4,6 +4,34 @@ FastAPI-based backend for the ML Assistant platform.
 
 ## Quick Start
 
+The interactive workspace uses the shared provider configured by
+`LLM_PROVIDER`. For free cloud inference, choose Cloudflare Workers AI or Groq;
+for fully offline use, select Ollama. See the repository's
+[`LLM_PROVIDER_SETUP.md`](../LLM_PROVIDER_SETUP.md) for current model catalogs,
+free-tier quotas, local setup, and backend-only secret handling.
+
+### Start the workspace on Windows
+
+From the repository root, copy `backend/.env.example` to `backend/.env`, set a
+free provider/model or configure Ollama, then run:
+
+```powershell
+$env:HOST = "127.0.0.1"
+python run_server.py
+```
+
+Open `http://127.0.0.1:8000/workspace`. To start the API directly without the
+Ollama warm-up helper:
+
+```powershell
+python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+The server reads configuration from `backend/.env`; keep provider credentials
+out of frontend files and public repositories. See the repository's
+[`DEPLOYMENT.md`](../DEPLOYMENT.md) before exposing the unauthenticated API to
+the public internet.
+
 ### Prerequisites
 - Python 3.11+
 - PostgreSQL 16+ with pgvector
@@ -81,8 +109,25 @@ backend/
 - `POST /projects` - Create project
 - `GET /projects` - List projects (paginated)
 - `GET /projects/{id}` - Get project
+- `GET /projects/{id}/brief` - Read project discovery/readiness status
+- `GET /projects/{id}/evaluation` - Read the latest persisted evaluator report
+- `POST /projects/{id}/evaluate` - Evaluate the approved brief and latest run
+- `GET /projects/{id}/export.zip` - Download project records, datasets, and available run artifacts
 - `PATCH /projects/{id}` - Update project
 - `DELETE /projects/{id}` - Archive project
+
+Project runs require a chat-based discovery brief covering the goal, data source,
+target selection, metric choice, and row limit. The interviewer presents the brief
+for confirmation; project-scoped REST and WebSocket starts are rejected until
+the current brief revision has been approved. The workspace home page shows any
+remaining details, a project evaluator, and the ZIP export. The evaluator runs
+after project experiments and on request; it records findings, evidence-based
+suggestions, and questions in project memory. It never edits datasets or starts
+or resumes training without an explicit user instruction.
+
+The repository also includes the persistent `Project Maintainer` Copilot agent
+in `.github/agents/project-maintainer.agent.md`. It handles verified code
+defects and asks before consequential or ambiguous changes.
 
 ### Sessions
 - `POST /sessions?project_id=` - Create session
@@ -136,6 +181,9 @@ backend/
 cd backend
 pytest tests/ -v
 ```
+
+From the repository root, the configured test command is
+`python -m pytest -q tests`.
 
 ## Code Quality
 

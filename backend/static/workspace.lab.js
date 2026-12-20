@@ -2,6 +2,262 @@
    AutoML Workspace — Model Lab, Experiments, Run inspector, Live Run monitor
    ========================================================================== */
 
+/* -------------------------------------------------------- agent timeline */
+
+// Session-scoped array to accumulate agent_message events
+let AGENT_TIMELINE_EVENTS = [];
+
+function renderAgentTimeline(events) {
+  const container = $("agentTimelineContainer");
+  if (!container) return;
+
+  // Filter for agent_message events only
+  const agentMessages = events.filter(e => e.type === "agent_message" && e.agent && e.text);
+  if (!agentMessages.length) {
+    container.innerHTML = '<p class="muted" style="padding:var(--s3)">No agent activity yet.</p>';
+    return;
+  }
+
+  // Group by agent
+  const byAgent = {};
+  agentMessages.forEach(msg => {
+    const agent = msg.agent || "unknown";
+    if (!byAgent[agent]) byAgent[agent] = [];
+    byAgent[agent].push(msg);
+  });
+
+  // Render vertical timeline
+  let html = '<div class="agent-timeline">';
+  Object.keys(byAgent).sort().forEach(agent => {
+    const msgs = byAgent[agent];
+    html += '<div class="agent-timeline-group">';
+    html += '<h4 class="agent-timeline-agent">' + esc(titleCase(agent)) + ' <span class="badge">' + msgs.length + '</span></h4>';
+    html += '<div class="agent-timeline-entries">';
+    msgs.forEach((msg, idx) => {
+      const hasReasoning = msg.reasoning && String(msg.reasoning).trim();
+      const ts = msg.ts ? new Date(msg.ts * 1000).toLocaleTimeString() : (msg.timestamp || "");
+      html += '<div class="agent-timeline-entry' + (hasReasoning ? ' has-reasoning' : '') + '" data-idx="' + idx + '" data-agent="' + esc(agent) + '">';
+      html += '<div class="agent-timeline-time">' + esc(ts) + '</div>';
+      html += '<div class="agent-timeline-text">' + esc(msg.text || "") + '</div>';
+      if (hasReasoning) {
+        html += '<div class="agent-timeline-reasoning" style="display:none">' + esc(msg.reasoning) + '</div>';
+        html += '<button class="agent-timeline-toggle" type="button" aria-label="Show reasoning">▸ Why</button>';
+      }
+      html += '</div>';
+    });
+    html += '</div></div>';
+  });
+  html += '</div>';
+
+  container.innerHTML = html;
+
+  // Wire up click handlers for expandable reasoning
+  els(".agent-timeline-entry.has-reasoning", container).forEach(entry => {
+    const toggle = entry.querySelector(".agent-timeline-toggle");
+    const reasoning = entry.querySelector(".agent-timeline-reasoning");
+    if (toggle && reasoning) {
+      toggle.onclick = () => {
+        const isExpanded = reasoning.style.display !== "none";
+        reasoning.style.display = isExpanded ? "none" : "block";
+        toggle.textContent = isExpanded ? "▸ Why" : "▾ Why";
+        toggle.setAttribute("aria-label", isExpanded ? "Show reasoning" : "Hide reasoning");
+      };
+    }
+  });
+}
+
+// Hook into WebSocket event handler in workspace.core.js
+// This will be called whenever new agent_message events arrive
+if (typeof window.onAgentTimelineEvent === "undefined") {
+  const originalOnEvent = window.onEvent;
+  window.onEvent = function(m) {
+    if (originalOnEvent) originalOnEvent.call(this, m);
+
+    // Accumulate agent_message events
+    if (m && m.type === "agent_message") {
+      AGENT_TIMELINE_EVENTS.push(m);
+      // Re-render timeline if the container exists
+      const container = $("agentTimelineContainer");
+      if (container) {
+        renderAgentTimeline(AGENT_TIMELINE_EVENTS);
+      }
+    }
+  };
+  window.onAgentTimelineEvent = true;
+}
+
+/* ----------------------------------------------- research provenance viewer */
+
+function renderResearchProvenance(featureHistory) {
+  const container = $("researchProvenanceContainer");
+  if (!container) return;
+
+  if (!featureHistory || !Array.isArray(featureHistory) || featureHistory.length === 0) {
+    container.innerHTML = '<p class="muted" style="padding:var(--s3)">No engineered features with research provenance.</p>';
+    return;
+  }
+
+  // Get best iteration's feature importance for impact scores
+  const bestIteration = (run && run.iterations && run.iterations.length > 0)
+    ? run.iterations.reduce((best, iter) =>
+        (iter.target_metric || 0) > (best.target_metric || 0) ? iter : best
+      )
+    : null;
+
+  const featureImportance = (bestIteration && bestIteration.feature_importance) || {};
+
+  // Render provenance chain for each feature
+  let html = '<div class="research-provenance">';
+
+  featureHistory.forEach((feature, idx) => {
+    const paperId = feature.paper_id || '';
+    const paperTitle = feature.paper_title || paperId || 'Unknown paper';
+    const technique = feature.technique || 'Unknown technique';
+    const featureName = feature.name || feature.feature_name || 'Unknown feature';
+    const impact = featureImportance[featureName];
+    const arxivUrl = paperId.match(/^\d+\.\d+$/)
+      ? `https://arxiv.org/abs/${paperId}`
+      : paperId.startsWith('http') ? paperId : null;
+
+    html += '<div class="provenance-card card" style="margin-bottom:var(--s3)">';
+    html += '<div class="provenance-chain">';
+
+    // Paper
+    html += '<div class="provenance-step">';
+    html += '<div class="provenance-icon" aria-hidden="true">📄</div>';
+    html += '<div class="provenance-content">';
+    html += '<h4>Paper</h4>';
+    if (arxivUrl) {
+      html += '<a href="' + esc(arxivUrl) + '" target="_blank" rel="noopener" class="provenance-link">' + esc(paperTitle) + '</a>';
+    } else {
+      html += '<p>' + esc(paperTitle) + '</p>';
+    }
+    html += '</div></div>';
+
+    html += '<div class="provenance-arrow">→</div>';
+
+    // Technique
+    html += '<div class="provenance-step">';
+    html += '<div class="provenance-icon" aria-hidden="true">🔬</div>';
+    html += '<div class="provenance-content">';
+    html += '<h4>Technique</h4>';
+    html += '<p>' + esc(technique) + '</p>';
+    html += '</div></div>';
+
+    html += '<div class="provenance-arrow">→</div>';
+
+    // Feature
+    html += '<div class="provenance-step">';
+    html += '<div class="provenance-icon" aria-hidden="true">⌗</div>';
+    html += '<div class="provenance-content">';
+    html += '<h4>Feature</h4>';
+    html += '<p class="mono">' + esc(featureName) + '</p>';
+    html += '</div></div>';
+
+    html += '<div class="provenance-arrow">→</div>';
+
+    // Impact
+    html += '<div class="provenance-step">';
+    html += '<div class="provenance-icon" aria-hidden="true">📊</div>';
+    html += '<div class="provenance-content">';
+    html += '<h4>Impact</h4>';
+    html += '<p>' + (impact !== undefined && impact !== null && isFinite(impact)
+      ? '<strong>' + num(impact, 4) + '</strong>'
+      : '<span class="muted">Not in best model</span>') + '</p>';
+    html += '</div></div>';
+
+    html += '</div></div>'; // Close chain and card
+  });
+
+  html += '</div>';
+
+  container.innerHTML = html;
+}
+
+/* ------------------------------------------------- iteration detail modal */
+
+function renderIterationDetail(iteration) {
+  if (!iteration || typeof iteration !== 'object') {
+    console.warn('renderIterationDetail: invalid iteration data');
+    return;
+  }
+
+  const metrics = iteration.metrics || {};
+  const hyperparams = iteration.hyperparameters || {};
+  const featureImportance = iteration.feature_importance || {};
+
+  // Build metrics display
+  const metricsHTML = Object.keys(metrics).length > 0
+    ? '<div class="kv">' + Object.entries(metrics).map(([k, v]) =>
+        kv(metricLabel(k), num(v))
+      ).join('') + '</div>'
+    : '<p class="muted">No metrics recorded</p>';
+
+  // Build hyperparameters display
+  const hyperparamsHTML = Object.keys(hyperparams).length > 0
+    ? '<div class="kv">' + Object.entries(hyperparams).map(([k, v]) =>
+        kv(k, String(v))
+      ).join('') + '</div>'
+    : '<p class="muted">Default hyperparameters (none overridden)</p>';
+
+  // Build feature importance chart HTML
+  const chartContainerId = 'iterDetailFiChart';
+  const fiChartHTML = Object.keys(featureImportance).length > 0
+    ? '<div class="chartbox" style="height:300px"><canvas id="' + chartContainerId + '"></canvas></div>'
+    : '<p class="muted">No feature importance recorded</p>';
+
+  // Build modal body HTML
+  const bodyHTML = `
+    <div class="iter-detail">
+      <div class="sect">
+        <h4>Model</h4>
+        <p class="mono">${esc(modelName(iteration.model || '—'))}</p>
+      </div>
+
+      <div class="sect">
+        <h4>Metrics</h4>
+        ${metricsHTML}
+      </div>
+
+      <div class="sect">
+        <h4>Hyperparameters</h4>
+        ${hyperparamsHTML}
+      </div>
+
+      <div class="sect">
+        <h4>Feature Importance</h4>
+        ${fiChartHTML}
+      </div>
+
+      <div class="sect">
+        <div class="kv">
+          ${kv('Training time', dur(iteration.training_time_seconds))}
+          ${kv('Iteration', String(iteration.iteration || '—'))}
+          ${iteration.dataset_snapshot_path ? kv('Dataset snapshot', '<a href="' + esc(iteration.dataset_snapshot_path) + '" class="mono" target="_blank" rel="noopener">View</a>') : ''}
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Open modal
+  modal('Iteration ' + (iteration.iteration || '?') + ' Details', bodyHTML, [
+    { label: 'Close', kind: 'pri', value: null }
+  ]).then(() => {
+    // Cleanup: destroy chart if it exists
+    const canvas = document.getElementById(chartContainerId);
+    if (canvas && canvas.chart) {
+      canvas.chart.destroy();
+    }
+  });
+
+  // Render feature importance chart after modal is visible
+  setTimeout(() => {
+    if (Object.keys(featureImportance).length > 0) {
+      buildFeatureImportanceChart(chartContainerId, featureImportance);
+    }
+  }, 50);
+}
+
 /* ------------------------------------------------------------- model lab */
 
 PAGES.lab = async function () {
@@ -456,12 +712,15 @@ async function openDiagnostics(rid) {
     const rec = Object.entries(d.metrics_recomputed || {}).map((e) => kv(metricLabel(e[0]), num(e[1])));
     const sto = Object.entries(d.stored_metrics || {}).map((e) => kv(metricLabel(e[0]), num(e[1])));
     body.innerHTML =
+      '<p class="hint">Recomputed against the saved dataset snapshot, not an independent holdout set.</p>' +
       '<div class="sect">' + sectHead("Recomputed") +
       '<div class="kv">' + (rec.length ? rec.join("") : kv("—", "none")) + "</div></div>" +
       '<div class="sect">' + sectHead("Stored") +
       '<div class="kv">' + (sto.length ? sto.join("") : kv("—", "none")) + "</div></div>" +
       (confusionMatrix(d.confusion_matrix)
         ? '<div class="sect">' + sectHead("Confusion matrix") + confusionMatrix(d.confusion_matrix) + "</div>" : "") +
+      (d.error_examples && d.error_examples.length
+        ? '<div class="sect">' + sectHead("Largest prediction errors") + errorExamplesTable(d.error_examples) + "</div>" : "") +
       '<details class="disc"><summary><span class="chev">▸</span> Metric glossary</summary><div class="dbody">' +
       '<div class="kv">' + Object.entries(d.glossary || {}).map((e) => kv(titleCase(e[0]), e[1])).join("") + "</div></div></details>";
   } catch (e) {
@@ -528,6 +787,7 @@ PAGES.run = async function () {
   const conf = diag && diag.confusion_matrix;
   const roc = diag && diag.roc;
   const pr = diag && diag.pr;
+  const taskType = (diag && diag.task_type) || ds.task_type || "";
 
   const panes = {
     overview:
@@ -549,8 +809,21 @@ PAGES.run = async function () {
     metrics: (function () {
       const m = best.metrics || {};
       const keys = Object.keys(m);
-      if (!keys.length) return emptyState("◎", "No metrics", "This run recorded no metrics.");
-      return '<div class="kpis">' + keys.map((k) => kpi(metricLabel(k), num(m[k]), "◎")).join("") + "</div>" +
+      return (keys.length
+        ? '<div class="kpis">' + keys.map((k) => kpi(metricLabel(k), num(m[k]), "◎")).join("") + "</div>"
+        : emptyState("◎", "No metrics", r.error
+          ? "Training failed before producing model metrics: " + r.error
+          : "This run recorded no metrics.")) +
+        (diag ? '<p class="hint" style="margin-top:var(--s4)">Diagnostics are recomputed against the saved dataset snapshot, not an independent holdout set.</p>' : "") +
+        (conf
+          ? '<div class="sect">' + sectHead("Confusion matrix") + '<div class="chartbox">' + confusionMatrix(conf) + "</div></div>"
+          : taskType.toLowerCase().indexOf("regression") >= 0
+            ? '<div class="sect">' + sectHead("Confusion matrix") + '<p class="hint">Not applicable to regression.</p></div>'
+            : !best.model
+              ? '<div class="sect">' + sectHead("Confusion matrix") + '<p class="hint">Unavailable: this run did not produce a trained model or predictions.</p></div>'
+              : "") +
+        (diag && diag.error_examples && diag.error_examples.length
+          ? '<div class="sect">' + sectHead("Largest prediction errors") + errorExamplesTable(diag.error_examples) + "</div>" : "") +
         (diag && diag.glossary
           ? '<details class="disc" style="margin-top:var(--s5)"><summary><span class="chev">▸</span> What each metric means</summary>' +
             '<div class="dbody"><div class="kv">' +
@@ -719,6 +992,52 @@ PAGES.monitor = function () {
       esc(titleCase(s)) + "</span></div>";
   }).join("");
 
+  // Build best model pill
+  const bestModelPill = iters.length > 0 && bestSoFar !== null
+    ? '<div class="best-model-pill"><span class="badge ok">Best: ' + esc(modelName(iters.reduce((best, iter) =>
+        (iter.target_metric || 0) > (best.target_metric || 0) ? iter : best
+      ).model || '—')) + ' · ' + num(bestSoFar) + '</span></div>'
+    : '';
+
+  // Calculate ETA
+  const etaHTML = (() => {
+    if (!maxIter || iters.length === 0 || stage !== 'TRAINING') return '';
+    const remaining = maxIter - iters.length;
+    if (remaining <= 0) return '';
+    const avgTime = elapsed ? elapsed / iters.length : 0;
+    const etaSeconds = avgTime * remaining;
+    return '<div class="eta-countdown"><span class="hint">ETA: ' + dur(etaSeconds) + '</span></div>';
+  })();
+
+  // Live metric chart HTML (Chart.js canvas)
+  const liveChartHTML = series.length >= 2
+    ? '<div class="chartbox" style="height:280px;margin-top:var(--s4)"><div class="cbt"><span aria-hidden="true">◈</span>Live Metric Progress</div><canvas id="liveMetricChart"></canvas></div>'
+    : '';
+
+  // Recent agent activity (last 5 messages with reasoning)
+  const recentAgentActivity = (() => {
+    const recentMessages = AGENT_TIMELINE_EVENTS.slice(-5).reverse();
+    if (recentMessages.length === 0) return '<p class="muted">No recent agent activity</p>';
+
+    let html = '<div class="agent-activity-stream">';
+    recentMessages.forEach(msg => {
+      const hasReasoning = msg.reasoning && String(msg.reasoning).trim();
+      const ts = msg.ts ? new Date(msg.ts * 1000).toLocaleTimeString() : (msg.timestamp || '');
+      html += '<div class="agent-activity-item">';
+      html += '<div class="agent-activity-header">';
+      html += '<span class="badge">' + esc(titleCase(msg.agent || 'unknown')) + '</span>';
+      html += '<span class="agent-activity-time">' + esc(ts) + '</span>';
+      html += '</div>';
+      html += '<div class="agent-activity-text">' + esc(msg.text || '') + '</div>';
+      if (hasReasoning) {
+        html += '<div class="agent-activity-reasoning">' + esc(msg.reasoning) + '</div>';
+      }
+      html += '</div>';
+    });
+    html += '</div>';
+    return html;
+  })();
+
   let chartHTML = "";
   if (series.length) {
     const bestLine = [];
@@ -737,6 +1056,7 @@ PAGES.monitor = function () {
   host.innerHTML =
     '<div class="sect"><div class="card"><div class="card-t"><h3>' +
     esc(run && run.runId ? run.runId : "No active run") + '</h3><span class="sp"></span>' + statusBadge(stage) + "</div>" +
+    bestModelPill + etaHTML +
     '<div class="btnrow" style="margin-bottom:var(--s4)">' +
     (busy ? '<button class="btn" id="mp2" type="button"><i aria-hidden="true">⏸</i> Pause</button>' : "") +
     (busy ? '<button class="btn danger" id="ms2" type="button"><i aria-hidden="true">■</i> Stop</button>' : "") +
@@ -751,6 +1071,7 @@ PAGES.monitor = function () {
     kpi("Current", num(cur), "◎") +
     kpi("Elapsed", dur(elapsed), "◷") + "</div>" +
     (run && run.last ? '<p class="hint" style="margin-top:var(--s4)">' + esc(run.last) + "</p>" : "") +
+    liveChartHTML +
     "</div></div>" +
 
     (busy
@@ -760,6 +1081,10 @@ PAGES.monitor = function () {
       : "") +
 
     '<div class="sect">' + sectHead("Current stage") + '<div class="stages">' + stages + "</div></div>" +
+
+    '<div class="sect">' + sectHead("Agent Activity Stream", '<span class="hint">last 5 messages with reasoning</span>') + recentAgentActivity + '</div>' +
+
+    '<div class="sect">' + sectHead("Agent Activity Timeline") + '<div id="agentTimelineContainer"></div></div>' +
 
     (series.length
       ? '<div class="sect">' + sectHead("Progress") + chartHTML + "</div>"
@@ -786,6 +1111,16 @@ PAGES.monitor = function () {
     toast("Logs hidden.", "info", "The run continues.");
   };
   wireLogButtons(host);
+
+  // Render agent timeline with accumulated events
+  renderAgentTimeline(AGENT_TIMELINE_EVENTS);
+
+  // Render live metric chart if enough data
+  setTimeout(() => {
+    if (series.length >= 2) {
+      buildMetricChart('liveMetricChart', iters);
+    }
+  }, 50);
 };
 
 async function requestStop(hard) {

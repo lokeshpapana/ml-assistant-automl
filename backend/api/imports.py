@@ -324,7 +324,7 @@ async def _check(
                 {"specs": feats, "adapted_specs": feats, "stage_only": True},
             )
         missing = sorted(
-            {c for c in (f.get("a"), f.get("b")) for f in feats if c and c not in target_cols}
+            {c for f in feats for c in (f.get("a"), f.get("b")) if c and c not in target_cols}
         )
         if not missing:
             return (

@@ -123,6 +123,13 @@ class DataFetcherAgent:
             raise ValueError(
                 f"Target column '{target}' contains only missing values — pick a different target."
             )
+
+        # Determine how target was selected for reasoning
+        if explicit_target := (requirements.target_column or "").strip():
+            target_selection_reason = f"User explicitly specified '{target}' as target column"
+        else:
+            target_selection_reason = f"Selected column '{target}' as target because it matches a standard ML target pattern (checked: target, label, class, y, outcome, etc.) or is the last column"
+
         requirements.target_column = target
         if requirements.task_type in ("auto", ""):
             requirements.task_type = task_type
@@ -145,6 +152,7 @@ class DataFetcherAgent:
                     f"Detected target='{target}', task={task_type}. "
                     f"Feature-engineering will mutate this same table in place."
                 ),
+                "reasoning": f"{target_selection_reason}. Dataset has {loaded['rows']:,} rows, {len(loaded['columns'])} columns; task type detected as {task_type} based on target column analysis.",
             }
         )
         return {

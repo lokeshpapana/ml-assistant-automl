@@ -6,12 +6,15 @@ event tagging, busy-guard isolation between two projects, WS helper path.
 """
 
 import asyncio
+import io
 import uuid
+import zipfile
 
 import pandas as pd
 import pytest
 import pytest_asyncio
-from httpx import AsyncClient, ASGITransport
+from conftest import approve_project_brief_for_test
+from httpx import ASGITransport, AsyncClient
 
 from backend.main import app
 from backend.orchestrator import get_orchestrator
@@ -102,6 +105,165 @@ async def test_start_rejects_malformed_project(client):
 
 
 @pytest.mark.asyncio
+async def test_project_start_requires_a_ready_approved_brief(client):
+    project = (
+        await client.post("/projects", json={"name": f"Discovery-{uuid.uuid4().hex[:6]}"})
+    ).json()
+    before = get_orchestrator().snapshot()["run_context"]
+
+    brief = await client.get(f"/projects/{project['id']}/brief")
+    assert brief.status_code == 200
+    assert brief.json()["can_start"] is False
+    assert "project goal" in brief.json()["missing"]
+
+    response = await client.post(
+        "/automl/start",
+        json={"project_id": project["id"], "goal": "Predict customer churn"},
+    )
+    assert response.status_code == 409
+    assert "success metric (or approval to choose automatically)" in response.json()["detail"]["missing"]
+    assert get_orchestrator().snapshot()["run_context"] == before
+
+    from backend.api.automl import _validate_ws_start
+
+    sent = []
+
+    class FakeWS:
+        async def send_json(self, payload):
+            sent.append(payload)
+
+    message = await _validate_ws_start(
+        {"event": "start", "project_id": project["id"], "config": {"goal": "x"}},
+        FakeWS(),
+    )
+    assert message is None
+    assert sent[0]["status"] == "needs_project_discussion"
+    assert sent[0]["code"] == 409
+
+    approved_config = {
+        "goal": "Predict customer churn",
+        "dataset_source": "synthetic",
+        "max_rows": 1000,
+        "target_column": "churn",
+        "metric": "accuracy >= 0.85",
+    }
+    approve_project_brief_for_test(project["id"], approved_config)
+    approved = await client.get(f"/projects/{project['id']}/brief")
+    assert approved.json()["can_start"] is True
+    changed = await client.post(
+        "/automl/start",
+        json={
+            "project_id": project["id"],
+            "config": {**approved_config, "goal": "Different unreviewed goal"},
+        },
+    )
+    assert changed.status_code == 409
+    assert "review changed run setting: goal" in changed.json()["detail"]["missing"]
+
+
+@pytest.mark.asyncio
+async def test_project_evaluator_report_is_persisted(client):
+    project = (
+        await client.post("/projects", json={"name": f"Evaluate-{uuid.uuid4().hex[:6]}"})
+    ).json()
+
+    before = await client.get(f"/projects/{project['id']}/evaluation")
+    assert before.status_code == 200
+    assert before.json()["status"] == "not_evaluated"
+
+    response = await client.post(f"/projects/{project['id']}/evaluate")
+    assert response.status_code == 200
+    assert response.json()["status"] == "needs_input"
+    assert response.json()["questions"]
+
+    after = await client.get(f"/projects/{project['id']}/evaluation")
+    assert after.json() == response.json()
+
+
+@pytest.mark.asyncio
+async def test_chat_evaluation_request_uses_project_evaluator(client, monkeypatch):
+    project = (
+        await client.post("/projects", json={"name": f"Chat-evaluate-{uuid.uuid4().hex[:6]}"})
+    ).json()
+    session = (
+        await client.post(
+            f"/sessions?project_id={project['id']}",
+            json={"name": "Evaluator test"},
+        )
+    ).json()
+    replies = []
+    orchestrator = get_orchestrator()
+    monkeypatch.setattr(
+        orchestrator,
+        "_agent_reply",
+        lambda text, pid, sid, **kwargs: replies.append((text, pid, sid, kwargs)),
+    )
+
+    result = orchestrator.handle_message(
+        {
+            "event": "chat",
+            "message": "Evaluate my project",
+            "project_id": project["id"],
+            "session_id": session["id"],
+        }
+    )
+
+    assert result["status"] == "ok"
+    assert replies[0][3]["agent"] == "project_evaluator"
+    assert "Project evaluation" in replies[0][0]
+    saved = await client.get(f"/projects/{project['id']}/evaluation")
+    assert saved.json()["status"] == "needs_input"
+
+
+@pytest.mark.asyncio
+async def test_project_export_zip_includes_registered_dataset(client):
+    project = (
+        await client.post("/projects", json={"name": f"Export-{uuid.uuid4().hex[:6]}"})
+    ).json()
+    uploaded = await client.post(
+        f"/datasets?project_id={project['id']}",
+        files={"file": ("customers.csv", b"age,churn\n31,0\n", "text/csv")},
+    )
+    assert uploaded.status_code == 201
+
+    response = await client.get(f"/projects/{project['id']}/export.zip")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        names = set(archive.namelist())
+        assert "project.json" in names
+        assert "datasets.json" in names
+        assert "datasets/" + uploaded.json()["id"] + "/customers.csv" in names
+        assert archive.read("datasets/" + uploaded.json()["id"] + "/customers.csv") == (
+            b"age,churn\n31,0\n"
+        )
+        assert "manifest.json" in names
+
+
+@pytest.mark.asyncio
+async def test_registered_dataset_preview_returns_uploaded_rows(client):
+    project = (
+        await client.post("/projects", json={"name": f"Preview-{uuid.uuid4().hex[:6]}"})
+    ).json()
+    uploaded = await client.post(
+        f"/datasets?project_id={project['id']}",
+        files={"file": ("customers.csv", b"age,churn\n31,0\n42,1\n", "text/csv")},
+    )
+    assert uploaded.status_code == 201
+
+    response = await client.get(f"/datasets/{uploaded.json()['id']}/preview?limit=1")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "rows": 2,
+        "columns": ["age", "churn"],
+        "dtypes": {"age": "int64", "churn": "int64"},
+        "preview": [{"age": 31, "churn": 0}],
+        "limit": 1,
+    }
+
+
+@pytest.mark.asyncio
 async def test_ws_start_helper_rejects_invalid():
     from backend.api.automl import _validate_ws_start
 
@@ -161,6 +323,9 @@ async def test_two_project_runs_stay_isolated(client):
             "target_column": "target",
         }
 
+    approve_project_brief_for_test(ida, tiny_cfg("A"))
+    approve_project_brief_for_test(idb, tiny_cfg("B"))
+
     async def wait_state(*states, timeout=120):
         for _ in range(int(timeout / 0.2)):
             if orch.state in states:
@@ -177,7 +342,7 @@ async def test_two_project_runs_stay_isolated(client):
     assert run_a
 
     # B starts while A runs -> busy, no orphan, A's context intact.
-    r = await client.post("/automl/start", json={"project_id": idb, "goal": "y"})
+    r = await client.post("/automl/start", json={"project_id": idb, "config": tiny_cfg("B")})
     assert r.json()["status"] == "busy"
     assert orch.snapshot()["run_context"]["project_id"] == ida
 

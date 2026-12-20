@@ -3,6 +3,7 @@ import uuid
 from pathlib import Path
 from uuid import UUID
 
+from backend.agents.common import json_safe
 from backend.api.schemas import (
     DatasetResponse,
     PaginatedResponse,
@@ -123,6 +124,30 @@ async def get_dataset(
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
     return dataset
+
+
+@router.get("/{dataset_id}/preview")
+async def preview_dataset(
+    dataset_id: UUID,
+    limit: int = Query(50, ge=1, le=100),
+    db: AsyncSession = Depends(get_async_session),
+) -> dict:
+    dataset = await db.get(Dataset, dataset_id)
+    if not dataset:
+        raise HTTPException(status_code=404, detail="Dataset not found")
+    path = Path(dataset.file_path)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Dataset file is missing on disk.")
+
+    df = read_tabular(path)
+    df.columns = [str(column) for column in df.columns]
+    return {
+        "rows": int(len(df)),
+        "columns": list(df.columns),
+        "dtypes": {str(column): str(dtype) for column, dtype in df.dtypes.items()},
+        "preview": json_safe(df.head(limit).to_dict(orient="records")),
+        "limit": limit,
+    }
 
 
 @router.delete("/{dataset_id}", status_code=status.HTTP_204_NO_CONTENT)

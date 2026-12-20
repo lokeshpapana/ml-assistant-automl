@@ -21,6 +21,9 @@ async def test_health_check(client):
 
 @pytest.mark.asyncio
 async def test_root(client):
-    response = await client.get("/")
-    assert response.status_code == 200
-    assert "ML Assistant API" in response.json()["message"]
+    response = await client.get("/", follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/static/workspace.html"
+    workspace = await client.get("/", follow_redirects=True)
+    assert workspace.status_code == 200
+    assert "AutoML Workspace" in workspace.text

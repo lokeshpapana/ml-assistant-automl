@@ -19,12 +19,14 @@ Endpoints
 from __future__ import annotations
 
 import shutil
+from threading import Lock
 from pathlib import Path
 
 from backend.config import settings
 from backend.database import async_session_maker, get_async_session
 from backend.orchestrator import get_orchestrator
 from backend.project_context import extract_run_context, validate_run_context
+from backend.project_planning import can_start_project
 from backend.research import fetch_paper_content, search_papers
 from backend.ws_bus import get_event_bus
 from fastapi import (
@@ -33,6 +35,7 @@ from fastapi import (
     File,
     HTTPException,
     Query,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -65,6 +68,18 @@ async def start_automl(
         config["project_id"] = validated["project_id"]
     if validated["session_id"]:
         config["session_id"] = validated["session_id"]
+    if validated["project_id"]:
+        from backend import runlog
+
+        allowed, missing = can_start_project(
+            runlog.get_memory(validated["project_id"]),
+            config,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=409,
+                detail={"message": "Discuss and confirm the project brief before starting.", "missing": missing},
+            )
     return get_orchestrator().start(config)
 
 
@@ -72,6 +87,165 @@ async def start_automl(
 async def stop_automl() -> dict:
     get_orchestrator().request_stop()
     return {"status": "stop_signal_sent", "state": get_orchestrator().state}
+
+
+@router.post("/api/chat")
+async def chat_with_interviewer(
+    request: Request,
+    body: dict,
+    db: AsyncSession = Depends(get_async_session),
+) -> dict:
+    """Chat with the LLM workspace agent (REST fallback for the WebSocket)."""
+    message = str(body.get("message") or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Message is required")
+    if len(message) > settings.llm_max_input_chars:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Message is too long. The limit is {settings.llm_max_input_chars} characters.",
+        )
+
+    project_id = body.get("project_id")
+    session_id = body.get("session_id")
+
+    if project_id or session_id:
+        try:
+            validated = await validate_run_context(project_id, session_id, db)
+            project_id = validated.get("project_id") or project_id
+            session_id = validated.get("session_id") or session_id
+        except HTTPException:
+            # Keep chat available for an unscoped request, but never attach an
+            # invalid id to persistent project/session history.
+            project_id = None
+            session_id = None
+    await db.close()
+
+    from backend.llm_usage import LLMRateLimitExceeded, llm_usage_guard
+
+    identity = llm_usage_guard.key(
+        request.client.host if request.client else None,
+        str(session_id) if session_id else None,
+        str(project_id) if project_id else None,
+    )
+    try:
+        llm_usage_guard.check(identity)
+    except LLMRateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Chat request limit reached. Please wait before trying again.",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+
+    text = await _website_agent_turn(message, project_id, session_id)
+    return {"text": text, "agent": "assistant"}
+
+
+@router.get("/llm/status")
+async def llm_status(check_health: bool = Query(False)) -> dict:
+    """Return provider/model health and in-process usage without credentials."""
+    import asyncio
+
+    from backend.agents.llm import get_llm
+
+    provider = get_llm()
+    status = await asyncio.to_thread(provider.status, check_health=check_health)
+    statuses = {item.get("provider"): item for item in status.get("providers", [])}
+    cloudflare_missing = [
+        name for name, value in (
+            ("CLOUDFLARE_ACCOUNT_ID", settings.cloudflare_account_id),
+            ("CLOUDFLARE_API_TOKEN", settings.cloudflare_api_token),
+            ("CLOUDFLARE_MODEL", settings.cloudflare_model),
+        ) if not value
+    ]
+    groq_missing = [
+        name for name, value in (
+            ("GROQ_API_KEY", settings.groq_api_key),
+            ("GROQ_MODEL", settings.groq_model),
+        ) if not value
+    ]
+    ollama_missing = [
+        name for name, value in (
+            ("OLLAMA_BASE_URL", settings.ollama_base_url),
+            ("OLLAMA_MODEL", settings.ollama_model),
+        ) if not value
+    ]
+    provider_options = [
+        {
+            "provider": "cloudflare",
+            "configured": not cloudflare_missing,
+            "model": settings.cloudflare_model or None,
+            "missing": cloudflare_missing,
+        },
+        {
+            "provider": "groq",
+            "configured": not groq_missing,
+            "model": settings.groq_model or None,
+            "missing": groq_missing,
+        },
+        {
+            "provider": "ollama",
+            "configured": not ollama_missing,
+            "reachable": statuses.get("ollama", {}).get("reachable"),
+            "model": settings.ollama_model or None,
+            "missing": ollama_missing,
+        },
+        {"provider": "local", "configured": True, "model": None, "missing": []},
+    ]
+    safe_status = {
+        key: value for key, value in status.items()
+        if key not in {"api_key", "token", "account_id"}
+    }
+    safe_status["provider_options"] = provider_options
+    return safe_status
+
+
+_website_agent = None
+_website_agent_lock = Lock()
+
+
+def _get_website_agent():
+    global _website_agent
+    if _website_agent is not None:
+        return _website_agent
+    with _website_agent_lock:
+        if _website_agent is None:
+            from backend.agents.website_agent import WebsiteAgent
+
+            _website_agent = WebsiteAgent()
+    return _website_agent
+
+
+async def _website_agent_turn(
+    message: str,
+    project_id: str | None,
+    session_id: str | None,
+    on_progress=None,
+    on_delta=None,
+) -> str:
+    """Persist one chat turn and route it through the shared LLM agent."""
+    from backend import runlog
+
+    runlog.save_chat(project_id, session_id, "user", _chat_history_text(message))
+    response = await _get_website_agent().respond(
+        message,
+        project_id=project_id,
+        session_id=session_id,
+        on_progress=on_progress,
+        on_delta=on_delta,
+    )
+    runlog.save_chat(project_id, session_id, "agent", response, agent="assistant")
+    return response
+
+
+def _chat_history_text(message: str) -> str:
+    """Keep pasted table rows out of durable conversation history."""
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    if len(lines) >= 4:
+        separators = [max(line.count(","), line.count("\t"), line.count(";")) for line in lines]
+        tabular_lines = sum(count >= 2 for count in separators)
+        if tabular_lines >= max(3, int(len(lines) * 0.6)):
+            return "[Pasted table data omitted from chat history; use dataset upload for analysis.]"
+    return message
 
 
 @router.get("/automl/state")
@@ -198,7 +372,7 @@ async def paper_content_proxy(paper_id: str) -> dict:
 
 @router.get("/ui")
 async def automl_ui() -> HTMLResponse:
-    content = (Path(__file__).parent.parent / "static" / "automl_ui.html").read_text()
+    content = (Path(__file__).parent.parent / "static" / "automl_ui.html").read_text(encoding="utf-8")
     return HTMLResponse(content)
 
 
@@ -240,7 +414,7 @@ async def resume_automl(
 @router.get("/workspace")
 async def workspace_ui() -> HTMLResponse:
     """Phase B project workspace shell. The classic /ui above is untouched."""
-    content = (Path(__file__).parent.parent / "static" / "workspace.html").read_text()
+    content = (Path(__file__).parent.parent / "static" / "workspace.html").read_text(encoding="utf-8")
     return HTMLResponse(content)
 
 
@@ -336,7 +510,19 @@ async def feature_undo(body: dict | None = None) -> dict:
 async def set_target(body: dict) -> dict:
     """Set the prediction target for the next run (validated against the table)."""
     orch = get_orchestrator()
-    col = (body or {}).get("column", "")
+    payload = body or {}
+    col = payload.get("column") or payload.get("target_column")
+    nested = payload.get("automl_target")
+    if isinstance(nested, str):
+        import json
+
+        try:
+            nested = json.loads(nested)
+        except json.JSONDecodeError:
+            nested = None
+    if not col and isinstance(nested, dict):
+        col = nested.get("target") or nested.get("column") or nested.get("target_column")
+    col = col if isinstance(col, str) else ""
     try:
         cols = orch.store.columns()
     except Exception as exc:
@@ -390,7 +576,94 @@ async def automl_websocket(ws: WebSocket) -> None:
         try:
             while True:
                 message = await ws.receive_json()
-                if (message.get("event") or message.get("type")) == "start":
+                event_type = message.get("event") or message.get("type")
+                if event_type == "chat":
+                    text = str(message.get("message") or message.get("content") or "").strip()
+                    if not text:
+                        await ws.send_json({"type": "ack", "status": "error", "detail": "Message is required"})
+                        continue
+                    if len(text) > settings.llm_max_input_chars:
+                        await ws.send_json(
+                            {
+                                "type": "ack",
+                                "status": "error",
+                                "detail": f"Message is too long. The limit is {settings.llm_max_input_chars} characters.",
+                            }
+                        )
+                        continue
+                    project_id = message.get("project_id")
+                    session_id = message.get("session_id")
+                    if project_id or session_id:
+                        try:
+                            async with async_session_maker() as db:
+                                validated = await validate_run_context(project_id, session_id, db)
+                            project_id = validated["project_id"]
+                            session_id = validated["session_id"]
+                        except HTTPException as exc:
+                            await ws.send_json(
+                                {"type": "ack", "status": "error", "detail": exc.detail, "code": exc.status_code}
+                            )
+                            continue
+                    from backend.llm_usage import LLMRateLimitExceeded, llm_usage_guard
+
+                    identity = llm_usage_guard.key(
+                        ws.client.host if ws.client else None,
+                        str(session_id) if session_id else None,
+                        str(project_id) if project_id else None,
+                    )
+                    try:
+                        llm_usage_guard.check(identity)
+                    except LLMRateLimitExceeded as exc:
+                        await ws.send_json(
+                            {
+                                "type": "ack",
+                                "status": "error",
+                                "detail": "Chat request limit reached. Please wait before trying again.",
+                                "retry_after": exc.retry_after,
+                            }
+                        )
+                        continue
+                    async def send_progress(detail: str) -> None:
+                        await ws.send_json(
+                            {
+                                "type": "chat_progress",
+                                "text": detail,
+                                "project_id": project_id,
+                                "session_id": session_id,
+                            }
+                        )
+
+                    async def send_delta(chunk: str) -> None:
+                        await ws.send_json(
+                            {
+                                "type": "chat_delta",
+                                "text": chunk,
+                                "project_id": project_id,
+                                "session_id": session_id,
+                            }
+                        )
+
+                    await send_progress("Reviewing your request...")
+                    reply = await _website_agent_turn(
+                        text,
+                        project_id,
+                        session_id,
+                        on_progress=send_progress,
+                        on_delta=send_delta,
+                    )
+                    await ws.send_json(
+                        {
+                            "type": "chat_response",
+                            "role": "agent",
+                            "agent": "assistant",
+                            "source": "llm",
+                            "text": reply,
+                            "project_id": project_id,
+                            "session_id": session_id,
+                        }
+                    )
+                    continue
+                if event_type == "start":
                     # Same project/session validation as REST. On failure send
                     # an error ack and start nothing (never kill the socket).
                     message = await _validate_ws_start(message, ws)
@@ -437,4 +710,22 @@ async def _validate_ws_start(message: dict, ws: WebSocket) -> dict | None:
         message["project_id"] = validated["project_id"]
     if validated["session_id"]:
         message["session_id"] = validated["session_id"]
+    if validated["project_id"]:
+        from backend import runlog
+
+        allowed, missing = can_start_project(
+            runlog.get_memory(validated["project_id"]),
+            ctx["config"],
+        )
+        if not allowed:
+            await ws.send_json(
+                {
+                    "type": "ack",
+                    "status": "needs_project_discussion",
+                    "detail": "Discuss and confirm the project brief before starting.",
+                    "missing": missing,
+                    "code": 409,
+                }
+            )
+            return None
     return message

@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI Thinking Animation Demo</title>
+<link rel="stylesheet" href="/static/workspace.css" />
+<style>
+body { padding: 40px; }
+.demo-section { margin: 40px 0; padding: 24px; background: var(--panel); border-radius: var(--r-md); border: 1px solid var(--line); }
+.demo-section h2 { margin-top: 0; color: var(--accent); }
+.demo-container { display: flex; gap: 24px; flex-wrap: wrap; align-items: center; margin: 16px 0; }
+button { padding: 12px 24px; background: var(--accent); color: white; border: none; border-radius: var(--r-sm); cursor: pointer; font-size: 14px; }
+button:hover { background: var(--accent-2); }
+#chatDemo { min-height: 300px; max-height: 400px; overflow-y: auto; background: var(--panel-2); border-radius: var(--r-md); padding: 16px; }
+.chat-message { padding: 12px 16px; margin: 8px 0; background: var(--panel-3); border-radius: var(--r-md); }
+.chat-message.agent-message { border-left: 3px solid var(--accent); }
+.chat-message.thinking { opacity: 0.8; }
+</style>
+</head>
+<body>
+
+<h1 style="color: var(--text); margin-bottom: 8px;">🧠 AI Thinking Animations</h1>
+<p style="color: var(--text-2); margin-bottom: 40px;">Visual feedback for when AI agents are processing</p>
+
+<!-- Demo 1: Different Animation Types -->
+<div class="demo-section">
+  <h2>1. Animation Styles</h2>
+  <div class="demo-container">
+    <div>
+      <p style="color: var(--text-2); margin-bottom: 8px;">Dots (Default)</p>
+      <div class="ai-thinking">
+        <div class="ai-thinking-icon"></div>
+        <span>AI is thinking</span>
+        <div class="ai-thinking-dots">
+          <div class="ai-thinking-dot"></div>
+          <div class="ai-thinking-dot"></div>
+          <div class="ai-thinking-dot"></div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <p style="color: var(--text-2); margin-bottom: 8px;">Spinner</p>
+      <div class="ai-thinking">
+        <div class="ai-thinking-icon"></div>
+        <span>Processing</span>
+        <div class="ai-thinking-spinner"></div>
+      </div>
+    </div>
+
+    <div>
+      <p style="color: var(--text-2); margin-bottom: 8px;">Wave</p>
+      <div class="ai-thinking">
+        <div class="ai-thinking-icon"></div>
+        <span>Analyzing</span>
+        <div class="ai-thinking-wave">
+          <div class="ai-thinking-wave-bar"></div>
+          <div class="ai-thinking-wave-bar"></div>
+          <div class="ai-thinking-wave-bar"></div>
+          <div class="ai-thinking-wave-bar"></div>
+          <div class="ai-thinking-wave-bar"></div>
+        </div>
+      </div>
+    </div>
+
+    <div>
+      <p style="color: var(--text-2); margin-bottom: 8px;">Typing Indicator</p>
+      <div class="ai-thinking-typing">
+        <div class="ai-thinking-typing-dot"></div>
+        <div class="ai-thinking-typing-dot"></div>
+        <div class="ai-thinking-typing-dot"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Demo 2: Chat Integration -->
+<div class="demo-section">
+  <h2>2. Chat Message Integration</h2>
+  <p style="color: var(--text-2); margin-bottom: 16px;">Shows AI thinking while generating response</p>
+
+  <div id="chatDemo"></div>
+
+  <button onclick="simulateChat()">Send Message & See Thinking Animation</button>
+  <button onclick="clearChat()" style="background: var(--panel-3); color: var(--text);">Clear</button>
+</div>
+
+<!-- Demo 3: Programmatic Control -->
+<div class="demo-section">
+  <h2>3. Programmatic Control</h2>
+  <p style="color: var(--text-2); margin-bottom: 16px;">Show/hide animations via JavaScript</p>
+
+  <div id="testContainer" style="min-height: 60px; padding: 16px; background: var(--panel-2); border-radius: var(--r-md);"></div>
+
+  <div style="margin-top: 16px; display: flex; gap: 12px;">
+    <button onclick="showThinking()">Show Thinking</button>
+    <button onclick="hideThinking()">Hide Thinking</button>
+    <button onclick="showCustom()">Custom Message</button>
+  </div>
+</div>
+
+<script src="/static/workspace.thinking.js"></script>
+<script>
+let currentAnimId = null;
+
+// Chat simulation
+let chatMessages = [];
+function simulateChat() {
+  const container = document.getElementById('chatDemo');
+
+  // Add user message
+  const userMsg = document.createElement('div');
+  userMsg.className = 'chat-message';
+  userMsg.innerHTML = '<div style="font-weight: 600; font-size: 13px; margin-bottom: 6px;">You</div><div>What's the best model for predicting customer churn?</div>';
+  container.appendChild(userMsg);
+
+  // Show thinking
+  const thinkingId = aiThinking.showInChat(container, 'AI Assistant');
+
+  // Simulate AI response after 2 seconds
+  setTimeout(() => {
+    aiThinking.replaceWithMessage(
+      thinkingId,
+      'For customer churn prediction, I recommend starting with tree-based ensemble models like Random Forest or XGBoost. They handle mixed features well, provide interpretability through feature importance, and typically achieve high accuracy. Would you like me to explain the differences between them?',
+      'AI Assistant'
+    );
+
+    // Scroll to bottom
+    container.scrollTop = container.scrollHeight;
+  }, 2000);
+
+  // Scroll to bottom
+  container.scrollTop = container.scrollHeight;
+}
+
+function clearChat() {
+  document.getElementById('chatDemo').innerHTML = '';
+}
+
+// Programmatic control
+function showThinking() {
+  const container = document.getElementById('testContainer');
+  currentAnimId = aiThinking.show(container, {
+    message: 'Processing your request',
+    type: 'dots',
+    position: 'replace'
+  });
+}
+
+function hideThinking() {
+  if (currentAnimId) {
+    aiThinking.hide(currentAnimId);
+    currentAnimId = null;
+  }
+}
+
+function showCustom() {
+  const container = document.getElementById('testContainer');
+  currentAnimId = aiThinking.show(container, {
+    message: 'Training models...',
+    type: 'wave',
+    position: 'replace'
+  });
+
+  // Auto-hide after 3 seconds
+  setTimeout(() => {
+    if (currentAnimId) {
+      aiThinking.hide(currentAnimId);
+      container.innerHTML = '<div style="color: var(--ok);">✓ Training complete!</div>';
+    }
+  }, 3000);
+}
+
+// Initial demo message
+setTimeout(() => {
+  const container = document.getElementById('chatDemo');
+  container.innerHTML = '<div style="color: var(--text-3); padding: 12px; text-align: center;">Click "Send Message" to see the thinking animation in action</div>';
+}, 100);
+</script>
+
+</body>
+</html>
