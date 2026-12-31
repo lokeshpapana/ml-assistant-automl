@@ -130,14 +130,22 @@ async def project_context(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     memory = runlog.get_memory(str(project_id))
-    latest = runlog.list_runs(project_id=str(project_id), limit=1)
+    from backend.database.models import Run
+    from backend.workflow_runs import reconcile_workflow_runs
+
+    await reconcile_workflow_runs(session, project_id)
+    records = await session.scalars(select(Run).where(Run.project_id == project_id)
+                                    .order_by(Run.created_at.desc()).limit(10))
+    latest = [runlog._run_to_dict(row) for row in records]
     latest_run = latest[0] if latest else None
+    completed = next((r for r in latest if r["status"] == "done" and r.get("best")), {})
+    dataset = completed.get("dataset") or memory.get("dataset") or {}
     return {
         "project_id": str(project_id),
         "goal": memory.get("goal") or project.description or project.name,
-        "task": memory.get("task_type"),
-        "dataset": memory.get("dataset"),
-        "target": memory.get("target"),
+        "task": dataset.get("task_type") or memory.get("task_type"),
+        "dataset": dataset,
+        "target": dataset.get("target_column") or memory.get("target"),
         "constraints": memory.get("constraints"),
         "decisions": (memory.get("decisions") or [])[-10:],
         "experiments": [
@@ -146,10 +154,10 @@ async def project_context(
                 "status": r["status"],
                 "best_model": (r.get("best") or {}).get("model"),
             }
-            for r in runlog.list_runs(project_id=str(project_id), limit=10)
+            for r in latest
         ],
-        "best_model": memory.get("best"),
-        "research": (memory.get("research") or [])[-10:],
+        "best_model": completed.get("best") or memory.get("best"),
+        "research": (completed.get("research") or memory.get("research") or [])[-10:],
         "warnings": memory.get("warnings") or [],
         "pending_config": memory.get("pending_config"),
         "current_run": (

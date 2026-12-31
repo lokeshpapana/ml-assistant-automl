@@ -7,8 +7,8 @@ from backend.main import app
 
 @pytest_asyncio.fixture
 async def client():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    from conftest import authenticated_async_client
+    async with authenticated_async_client(app) as ac:
         yield ac
 
 

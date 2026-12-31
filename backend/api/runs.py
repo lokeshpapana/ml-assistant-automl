@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend import runlog
 from backend.database import get_async_session
-from backend.database.models import Project
+from backend.database.models import Project, Run, RunEvent
 
 router = APIRouter(tags=["runs"])
 
@@ -53,32 +53,57 @@ def _get_run_or_404(run_id: str) -> dict:
     return run
 
 
+async def _load_run(db: AsyncSession, run_id: str) -> dict:
+    row = await db.get(Run, _check_run_id(run_id))
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    return runlog._run_to_dict(row)
+
+
+async def _load_events(db: AsyncSession, run_id: str, limit: int) -> list[dict]:
+    from sqlalchemy import select
+
+    rows = (await db.execute(select(RunEvent).where(RunEvent.run_id == run_id)
+                             .order_by(RunEvent.ts).limit(limit))).scalars()
+    return [{"ts": r.ts.isoformat() if r.ts else None, "event_type": r.event_type,
+             "status": r.status, "message": r.message, "progress": r.progress,
+             "stage": r.stage, "duration_ms": r.duration_ms, "metadata": r.metadata_ or {}}
+            for r in rows]
+
+
 @router.get("/runs")
 async def list_runs(
     project_id: UUID | None = None,
     status: str | None = None,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    db: AsyncSession = Depends(get_async_session),
 ) -> dict:
     """List persisted runs, optionally filtered. Newest first."""
+    from sqlalchemy import select
+    from backend.workflow_runs import reconcile_workflow_runs
+
+    await reconcile_workflow_runs(db, project_id)
+    query = select(Run).order_by(Run.created_at.desc()).offset(offset).limit(limit)
+    if project_id:
+        query = query.where(Run.project_id == project_id)
+    if status:
+        query = query.where(Run.status == status)
+    rows = (await db.execute(query)).scalars().all()
     return {
-        "runs": runlog.list_runs(
-            project_id=str(project_id) if project_id else None,
-            status=status,
-            limit=limit,
-            offset=offset,
-        ),
+        "runs": [runlog._run_to_dict(row) for row in rows],
         "limit": limit,
         "offset": offset,
     }
 
 
 @router.get("/runs/{run_id}")
-async def get_run(run_id: str, events_limit: int = Query(1000, ge=0, le=5000)) -> dict:
+async def get_run(run_id: str, events_limit: int = Query(1000, ge=0, le=5000),
+                  db: AsyncSession = Depends(get_async_session)) -> dict:
     """Complete run record: metadata, status, progress, stages, timestamps,
     metrics, model, dataset, events, errors, artifacts. Refresh-safe."""
-    run = _get_run_or_404(run_id)
-    events = runlog.list_events(run_id, limit=events_limit)
+    run = await _load_run(db, run_id)
+    events = await _load_events(db, run_id, events_limit)
     stages = sorted({e.get("stage") for e in events if e.get("stage")})
     durations = [
         (events[i + 1]["ts"], events[i]["ts"])
@@ -108,15 +133,22 @@ async def get_run(run_id: str, events_limit: int = Query(1000, ge=0, le=5000)) -
 
 
 @router.get("/runs/{run_id}/diagnostics")
-async def run_diagnostics(run_id: str) -> dict:
+async def run_diagnostics(run_id: str, db: AsyncSession = Depends(get_async_session)) -> dict:
     """Recomputed evaluation evidence for the run's best model.
 
     Loads the stored ``.pkl`` bundle + dataset snapshot CSV and recomputes -
     nothing is taken on trust from stored metrics. Omits (with reasons) anything
     mathematically invalid for the task (e.g. ROC for multiclass/regression).
     """
-    run = _get_run_or_404(run_id)
+    run = await _load_run(db, run_id)
     best = run.get("best") or {}
+    if (run.get("config") or {}).get("source") == "research_workflow":
+        return {"run_id": run_id, "model": best.get("model"),
+                "task_type": (run.get("dataset") or {}).get("task_type"),
+                "evidence_scope": "recorded_holdout", "stored_metrics": best.get("metrics") or {},
+                "glossary": GLOSSARY,
+                "omitted": ["These are recorded held-out metrics. A separate evaluation snapshot was not saved, "
+                            "so diagnostics cannot be independently recomputed."]}
     bundle, df, target = _load_best_bundle(run, best)
     model = bundle.get("model")
     engineer = bundle.get("engineer")
@@ -407,11 +439,24 @@ async def project_report(
     project = await db.get(ProjectRow, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+    from sqlalchemy import select
+    from backend.workflow_runs import reconcile_workflow_runs
+
+    await reconcile_workflow_runs(db, project_id)
     memory = runlog.get_memory(str(project_id))
-    run = runlog.get_run(run_id) if run_id else _latest_done_run(str(project_id))
-    if run_id and run is None:
-        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
-    events = runlog.list_events(run["run_id"]) if run else []
+    if run_id:
+        run = await _load_run(db, run_id)
+        if run.get("project_id") != str(project_id):
+            raise HTTPException(status_code=404, detail="Run not found in this project")
+    else:
+        run = None
+        for status in ("done", "paused", "failed", "running"):
+            row = await db.scalar(select(Run).where(Run.project_id == project_id, Run.status == status)
+                                  .order_by(Run.created_at.desc()).limit(1))
+            if row:
+                run = runlog._run_to_dict(row)
+                break
+    events = await _load_events(db, run["run_id"], 5000) if run else []
     report = _build_report(project, memory, run, events)
     if run:
         runlog.log_event(
@@ -460,24 +505,36 @@ def _build_report(project: Any, memory: dict, run: dict | None, events: list) ->
         for e in events
         if e.get("event_type") == "model_training"
     ]
+    if not iters and best:
+        iters = [{"iteration": i + 1, "model": trial.get("model"), "params": {},
+                  "metrics": trial.get("metrics") or {}, "target_met": None}
+                 for i, trial in enumerate(best.get("trials") or [])]
     target_metric = ((run or {}).get("config") or {}).get("metric", "target_metric")
+    lower_is_better = target_metric in {"mae", "rmse", "mse"}
+    for trial in iters:
+        trial["target_metric"] = (trial.get("metrics") or {}).get(target_metric)
     ranked = sorted(
         iters,
-        key=lambda r: (r.get("metrics") or {}).get(target_metric, float("-inf")),
-        reverse=True,
+        key=lambda r: (r.get("metrics") or {}).get(target_metric, float("inf") if lower_is_better else float("-inf")),
+        reverse=not lower_is_better,
     )
     limitations = list((memory.get("warnings") or []))
+    if dataset.get("limitations"):
+        limitations.append(dataset["limitations"])
+    if dataset.get("license"):
+        limitations.append("Dataset license: " + dataset["license"] +
+                           (". " + dataset["license_url"] if dataset.get("license_url") else ""))
     limitations.append(
         "Evaluation uses a single holdout split (no cross-validation in AutoML track)."
     )
     if not run:
         limitations.append("No completed run is stored for this project yet — run AutoML first.")
     recommendations = []
-    if best and best.get("target_met"):
+    if best and best.get("target_met") is True:
         recommendations.append(
-            f"Target met by {best.get('model')} — export the artifact for deployment."
+            f"Target met by {best.get('model')}. Review the dataset usage restrictions before using the artifact."
         )
-    elif run:
+    elif best and best.get("target_met") is False:
         recommendations.append(
             "Target not met — try more iterations, additional features, or a looser target."
         )
@@ -507,7 +564,9 @@ def _build_report(project: Any, memory: dict, run: dict | None, events: list) ->
         "experiments": ranked,
         "best_model": best,
         "evaluation": {
-            "note": "Open the Evaluation page for recomputed diagnostics of the best model."
+            "note": ("Held-out metrics were recorded; no independent diagnostic snapshot was saved."
+                     if (run or {}).get("config", {}).get("source") == "research_workflow"
+                     else "Open the Evaluation page for recomputed diagnostics of the best model.")
         },
         "limitations": limitations,
         "reproducibility": {
@@ -559,7 +618,7 @@ def _table(rows: list) -> str:
     head = "| iter | model | target | met |\n|---|---|---|---|"
     lines = [head] + [
         f"| {r.get('iteration')} | {r.get('model')} | "
-        f"{((r.get('metrics') or {}).get('target_metric') if isinstance(r.get('metrics'), dict) else r.get('metrics'))} | {r.get('target_met')} |"
+        f"{r.get('target_metric')} | {r.get('target_met')} |"
         for r in rows[:30]
     ]
     return "\n".join(lines)
@@ -594,7 +653,7 @@ def _report_html(r: dict) -> str:
 
 
 @router.get("/runs/{run_id}/research")
-async def run_research(run_id: str) -> dict:
+async def run_research(run_id: str, db: AsyncSession = Depends(get_async_session)) -> dict:
     """Research findings behind a run, with honest provenance.
 
     Each card is labeled OFFLINE KNOWLEDGE (curated paper bank, no network
@@ -603,7 +662,7 @@ async def run_research(run_id: str) -> dict:
     """
     from backend.research.paper_bank import OFFLINE_PAPER_BANK
 
-    run = _get_run_or_404(run_id)
+    run = await _load_run(db, run_id)
     offline_ids = {c.get("paper_id") for c in OFFLINE_PAPER_BANK}
     cards = []
     for f in run.get("research") or []:
@@ -614,10 +673,11 @@ async def run_research(run_id: str) -> dict:
                 "title": f.get("title"),
                 "technique": f.get("technique"),
                 "feature": f.get("feature"),
-                "origin": "OFFLINE KNOWLEDGE"
-                if pid in offline_ids
-                else ("LIVE RESEARCH" if pid else "HEURISTIC"),
-                "url": f"https://arxiv.org/abs/{pid}" if pid else None,
+                "source": f.get("source"),
+                "origin": "OFFLINE KNOWLEDGE" if pid in offline_ids else
+                          ("RECORDED SOURCE" if f.get("url") or pid else "HEURISTIC"),
+                "url": f.get("url") or (f"https://arxiv.org/abs/{pid}" if pid else None),
             }
         )
-    return {"run_id": run_id, "cards": cards}
+    return {"run_id": run_id, "cards": cards, "research": cards,
+            "source_evidence": (run.get("config") or {}).get("research_evidence", [])}

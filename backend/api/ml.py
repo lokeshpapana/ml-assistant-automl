@@ -229,9 +229,11 @@ async def get_experiment_results(
 
     from ml.evaluation.ranking import rank_models
 
+    metric = experiment.config.get("metric", "f1" if experiment.config.get("task_type") == "classification" else "r2")
     ranked = rank_models(
         [r for r in model_results if r.get("metrics")],
-        primary_metric="f1" if experiment.config.get("task_type") == "classification" else "r2",
+        primary_metric=metric,
+        optimization_direction="minimize" if metric in {"mae", "rmse"} else "maximize",
     )
 
     return {
@@ -263,12 +265,15 @@ async def get_best_model(
         raise HTTPException(status_code=404, detail="No models found for this experiment")
 
     task_type = experiment.config.get("task_type", "classification")
-    primary_metric = "f1" if task_type == "classification" else "r2"
+    primary_metric = experiment.config.get("metric", "f1" if task_type == "classification" else "r2")
+    minimize = primary_metric in {"mae", "rmse"}
 
     best = None
-    best_score = -1
+    best_score = float("-inf")
     for m in models:
-        score = m.metrics.get(primary_metric, 0)
+        if primary_metric not in m.metrics:
+            continue
+        score = m.metrics[primary_metric] * (-1 if minimize else 1)
         if score > best_score:
             best_score = score
             best = m

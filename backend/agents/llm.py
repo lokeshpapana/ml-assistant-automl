@@ -1,6 +1,6 @@
 """Free-tier and local LLM provider abstraction for the multi-agent engine.
 
-The application factory supports Cloudflare Workers AI, Groq, Ollama, and a
+The application factory supports Cloudflare Workers AI, Groq, NVIDIA NIM, Ollama, and a
 deterministic offline provider. The website never routes through paid APIs.
 """
 
@@ -18,6 +18,25 @@ from typing import Any
 from pydantic import TypeAdapter
 
 from backend.config import settings
+
+
+# Chat-capable models currently listed in Groq's Free Plan rate-limit table.
+# Keep this allowlist separate from Groq's full API catalog so the workspace
+# never offers speech, moderation-only, enterprise, or billed-only models here.
+GROQ_FREE_CHAT_MODELS = (
+    {"id": "openai/gpt-oss-120b", "label": "GPT OSS 120B · strongest"},
+    {"id": "openai/gpt-oss-20b", "label": "GPT OSS 20B · faster"},
+    {"id": "qwen/qwen3.8-27b", "label": "Qwen 3.8 27B · preview"},
+)
+GROQ_DEFAULT_FREE_CHAT_MODEL = GROQ_FREE_CHAT_MODELS[0]["id"]
+
+# Official NVIDIA developer catalog, not a guarantee of account quota.
+# https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b
+# https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b
+NVIDIA_FREE_CHAT_MODELS = (
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+)
 
 _OPENAI_COMPATIBLE_PROVIDERS: weakref.WeakSet = weakref.WeakSet()
 
@@ -144,6 +163,7 @@ class BaseLLM:
             }
         else:
             request.insert(0, {"role": "system", "content": instruction})
+        kwargs.setdefault("structured_output", True)
         raw = str(self.chat(request, **kwargs) or "").strip()
         if raw.startswith("```"):
             raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
@@ -338,6 +358,23 @@ class OllamaProvider(BaseLLM):
         if tools:
             body["tools"] = tools
 
+        try:
+            data = self._request(body, tools, kwargs)
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(self.name, None,
+                                   f"{type(exc).__name__} after {time.perf_counter() - started:.1f}s", True) from exc
+        if data.get("done_reason") == "length":
+            if kwargs.get("on_token") and not tools:
+                note = "\n\n(Response ended early. Ask me to continue.)"
+                data["message"]["content"] += note
+                kwargs["on_token"](note)
+            else:
+                raise LLMProviderError(self.name, None, "response exceeded the output limit", True)
+        return self._parse_ollama(data, started, tools)
+
+    def _request(self, body, tools, kwargs):
+        import httpx
+
         if kwargs.get("on_token") and not tools:
             content_parts: list[str] = []
             callback = kwargs["on_token"]
@@ -370,6 +407,9 @@ class OllamaProvider(BaseLLM):
             )
             resp.raise_for_status()
             data = resp.json()
+        return data
+
+    def _parse_ollama(self, data, started, tools):
         self._record_usage(data, (time.perf_counter() - started) * 1000)
         msg = data.get("message") or {}
         content = str(msg.get("content") or "")
@@ -539,6 +579,8 @@ class OpenAICompatibleProvider(BaseLLM):
     def _consume_sse(response: Any, on_token: Any) -> dict[str, Any]:
         parts: list[str] = []
         usage: dict[str, Any] = {}
+        finished = False
+        truncated = False
         for raw_line in response.iter_lines():
             line = raw_line.decode("utf-8", errors="ignore") if isinstance(raw_line, bytes) else str(raw_line)
             line = line.strip()
@@ -546,6 +588,7 @@ class OpenAICompatibleProvider(BaseLLM):
                 continue
             data_line = line[5:].strip()
             if data_line == "[DONE]":
+                finished = True
                 break
             try:
                 event = json.loads(data_line)
@@ -553,6 +596,9 @@ class OpenAICompatibleProvider(BaseLLM):
                 continue
             choices = event.get("choices") or []
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason"):
+                    finished = True
+                    truncated = choices[0]["finish_reason"] == "length"
                 delta = choices[0].get("delta") or {}
                 token = delta.get("content")
                 if isinstance(token, str) and token:
@@ -560,6 +606,10 @@ class OpenAICompatibleProvider(BaseLLM):
                     on_token(token)
             if isinstance(event.get("usage"), dict):
                 usage = event["usage"]
+        if truncated or not finished:
+            note = "\n\n(Response ended early. Ask me to continue.)"
+            parts.append(note)
+            on_token(note)
         return {"choices": [{"message": {"content": "".join(parts)}}], "usage": usage}
 
     def _post_sync(self, body: dict[str, Any], timeout: float, on_token: Any | None) -> dict[str, Any]:
@@ -596,6 +646,10 @@ class OpenAICompatibleProvider(BaseLLM):
                     return result
             except LLMProviderError:
                 raise
+            except httpx.TimeoutException as exc:
+                elapsed = time.perf_counter() - started
+                self._record({}, elapsed * 1000, failed=True)
+                raise LLMProviderError(self.name, None, f"{type(exc).__name__} after {elapsed:.1f}s", True) from exc
             except httpx.RequestError as exc:
                 if attempt < self.max_retries:
                     retry_delay = self._retry_delay(attempt)
@@ -632,6 +686,10 @@ class OpenAICompatibleProvider(BaseLLM):
                     return data
             except LLMProviderError:
                 raise
+            except httpx.TimeoutException as exc:
+                elapsed = time.perf_counter() - started
+                self._record({}, elapsed * 1000, failed=True)
+                raise LLMProviderError(self.name, None, f"{type(exc).__name__} after {elapsed:.1f}s", True) from exc
             except httpx.RequestError as exc:
                 if attempt < self.max_retries:
                     retry_delay = self._retry_delay(attempt)
@@ -684,7 +742,8 @@ class OpenAICompatibleProvider(BaseLLM):
         *,
         stream: bool,
     ) -> dict[str, Any]:
-        configured_max = max(1, int(getattr(settings, "llm_max_output_tokens", 512)))
+        configured_max = max(1, int(settings.llm_structured_max_tokens if kwargs.get("structured_output")
+                                    else getattr(settings, "llm_max_output_tokens", 512)))
         requested_max = max(1, int(kwargs.get("max_tokens", min(512, configured_max))))
         body: dict[str, Any] = {
             "model": kwargs.get("model") or self.model,
@@ -699,8 +758,10 @@ class OpenAICompatibleProvider(BaseLLM):
         return body
 
     @staticmethod
-    def _parse_result(data: dict[str, Any], tools: list[dict[str, Any]] | None) -> dict[str, Any]:
+    def _parse_result(data: dict[str, Any], tools: list[dict[str, Any]] | None, provider: str = "LLM") -> dict[str, Any]:
         choice = (data.get("choices") or [{}])[0]
+        if choice.get("finish_reason") == "length":
+            raise LLMProviderError(provider, None, "response exceeded the output limit", True)
         message = choice.get("message") or {}
         content = str(message.get("content") or "")
         calls = _normalize_tool_calls(message.get("tool_calls"))
@@ -718,7 +779,7 @@ class OpenAICompatibleProvider(BaseLLM):
         on_token = kwargs.get("on_token") if not tools else None
         body = self._body(messages, tools, kwargs, stream=bool(on_token))
         data = self._post_sync(body, float(kwargs.get("timeout", getattr(settings, "llm_timeout_seconds", 25))), on_token)
-        return self._parse_result(data, tools)
+        return self._parse_result(data, tools, self.name)
 
     async def chat_with_tools_async(
         self,
@@ -733,7 +794,7 @@ class OpenAICompatibleProvider(BaseLLM):
         data = await self._post_async(
             body, float(kwargs.get("timeout", getattr(settings, "llm_timeout_seconds", 25)))
         )
-        return self._parse_result(data, tools)
+        return self._parse_result(data, tools, self.name)
 
     def chat(self, messages: list[dict[str, Any]], **kwargs: Any) -> str:
         return self.chat_with_tools(messages, tools=None, **kwargs)["content"]
@@ -880,6 +941,36 @@ class GroqProvider(OpenAICompatibleProvider):
         )
 
 
+class NVIDIAProvider(OpenAICompatibleProvider):
+    name = "nvidia"
+
+    def __init__(self, api_key: str, model: str):
+        super().__init__(
+            model=model,
+            endpoint="https://integrate.api.nvidia.com/v1",
+            api_key=api_key,
+            max_retries=0,
+        )
+
+    def available(self) -> bool:
+        return super().available() and self.model in NVIDIA_FREE_CHAT_MODELS
+
+    def _body(self, messages, tools, kwargs, *, stream):
+        if not self.available():
+            raise LLMProviderError(self.name, None, "is not configured with a supported model", False)
+        body = super()._body(messages, tools, kwargs, stream=stream)
+        body["model"] = self.model  # never accept a request-supplied model override
+        body["temperature"] = min(1, max(0, float(body["temperature"])))
+        if len(json.dumps(body, ensure_ascii=False)) > 50_000:
+            raise LLMProviderError(self.name, None, "request exceeded the input limit", False)
+        return body
+
+    def _http_error(self, response):
+        if response.status_code in {402, 429}:
+            return LLMProviderError(self.name, response.status_code, "free allowance unavailable; check provider account", False)
+        return super()._http_error(response)
+
+
 class ResilientLLM(BaseLLM):
     """Try configured free providers in order, then use a local-only fallback."""
 
@@ -962,7 +1053,8 @@ class ResilientLLM(BaseLLM):
         if not any(provider.available() for provider in providers):
             raise LLMProviderError(self.requested_provider, None, "is not configured", False)
         bounded = dict(kwargs)
-        max_output = max(1, int(getattr(settings, "llm_max_output_tokens", 512)))
+        max_output = max(1, int(settings.llm_structured_max_tokens if bounded.get("structured_output")
+                                else getattr(settings, "llm_max_output_tokens", 512)))
         bounded["max_tokens"] = min(
             max_output,
             max(1, int(bounded.get("max_tokens", max_output))),
@@ -1015,7 +1107,8 @@ class ResilientLLM(BaseLLM):
         if not any(provider.available() for provider in providers):
             raise LLMProviderError(self.requested_provider, None, "is not configured", False)
         bounded = dict(kwargs)
-        max_output = max(1, int(getattr(settings, "llm_max_output_tokens", 512)))
+        max_output = max(1, int(settings.llm_structured_max_tokens if bounded.get("structured_output")
+                                else getattr(settings, "llm_max_output_tokens", 512)))
         bounded["max_tokens"] = min(
             max_output,
             max(1, int(bounded.get("max_tokens", max_output))),
@@ -1077,12 +1170,12 @@ class ResilientLLM(BaseLLM):
             return change
 
 
-def get_llm(provider_override: str | None = None, model_override: str | None = None) -> BaseLLM:
+def get_llm(provider_override: str | None = None, model_override: str | None = None, *, allow_fallback: bool = True) -> BaseLLM:
     provider = (provider_override or settings.llm_provider or "local").lower()
     if provider == "local":
         return LocalLLM()
-    if provider not in {"cloudflare", "groq", "ollama"}:
-        raise ValueError("Unsupported LLM provider. Use Cloudflare, Groq, Ollama, or local.")
+    if provider not in {"cloudflare", "groq", "nvidia", "ollama"}:
+        raise ValueError("Unsupported LLM provider. Use Cloudflare, Groq, NVIDIA, Ollama, or local.")
 
     def build(name: str, override: str | None = None) -> BaseLLM:
         if name == "cloudflare":
@@ -1092,7 +1185,14 @@ def get_llm(provider_override: str | None = None, model_override: str | None = N
                 override or settings.cloudflare_model,
             )
         if name == "groq":
-            return GroqProvider(settings.groq_api_key, override or settings.groq_model)
+            return GroqProvider(
+                settings.groq_api_key,
+                override or settings.groq_model or GROQ_DEFAULT_FREE_CHAT_MODEL,
+            )
+        if name == "nvidia":
+            if override and override != settings.nvidia_model:
+                raise ValueError("NVIDIA model must match the server configuration")
+            return NVIDIAProvider(settings.nvidia_api_key, settings.nvidia_model)
         if name == "ollama":
             return OllamaProvider(
                 base_url=settings.ollama_base_url,
@@ -1105,7 +1205,7 @@ def get_llm(provider_override: str | None = None, model_override: str | None = N
     primary = build(provider, model_override)
     providers: list[BaseLLM] = [primary]
     fallback_name = (settings.llm_fallback_provider or "none").lower()
-    if fallback_name not in {"none", provider}:
+    if allow_fallback and provider != "nvidia" and fallback_name not in {"none", provider}:
         providers.append(build(fallback_name))
     return ResilientLLM(providers, requested_provider=provider)
 

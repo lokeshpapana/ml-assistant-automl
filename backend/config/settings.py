@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     app_name: str = "ML Assistant API"
     app_version: str = "0.1.0"
     debug: bool = Field(default=False, alias="DEBUG")
-    host: str = Field(default="0.0.0.0", alias="HOST")
+    host: str = Field(default="127.0.0.1", alias="HOST")
     port: int = Field(default=8000, alias="PORT")
 
     # Database (defaults to SQLite so the platform runs fully offline/locally for testing
@@ -71,13 +71,15 @@ class Settings(BaseSettings):
 
     # Free cloud inference or local inference. Model IDs stay operator-configured because
     # each provider's current free-tier catalog and quota can change.
-    llm_provider: str = Field(default="cloudflare", alias="LLM_PROVIDER")
-    llm_fallback_provider: str = Field(default="ollama", alias="LLM_FALLBACK_PROVIDER")
+    llm_provider: str = Field(default="local", alias="LLM_PROVIDER")
+    llm_fallback_provider: str = Field(default="none", alias="LLM_FALLBACK_PROVIDER")
     cloudflare_account_id: str = Field(default="", alias="CLOUDFLARE_ACCOUNT_ID")
     cloudflare_api_token: str = Field(default="", alias="CLOUDFLARE_API_TOKEN")
     cloudflare_model: str = Field(default="", alias="CLOUDFLARE_MODEL")
     groq_api_key: str = Field(default="", alias="GROQ_API_KEY")
     groq_model: str = Field(default="", alias="GROQ_MODEL")
+    nvidia_api_key: str = Field(default="", alias="NVIDIA_API_KEY")
+    nvidia_model: str = Field(default="", alias="NVIDIA_MODEL")
     ollama_base_url: str = Field(
         default="http://127.0.0.1:11436",
         validation_alias=AliasChoices("LOCAL_LLM_BASE_URL", "OLLAMA_BASE_URL"),
@@ -91,6 +93,7 @@ class Settings(BaseSettings):
     llm_retry_max_wait_seconds: float = Field(default=2.0, alias="LLM_RETRY_MAX_WAIT_SECONDS")
     llm_temperature: float = Field(default=0.2, alias="LLM_TEMPERATURE")
     llm_max_output_tokens: int = Field(default=512, alias="LLM_MAX_TOKENS")
+    llm_structured_max_tokens: int = Field(default=2048, alias="LLM_STRUCTURED_MAX_TOKENS", ge=256, le=8192)
     llm_streaming: bool = Field(default=True, alias="LLM_STREAMING")
     llm_max_input_chars: int = Field(default=8_000, alias="LLM_MAX_INPUT_CHARS")
     llm_rate_limit_requests: int = Field(default=12, alias="LLM_RATE_LIMIT_REQUESTS")

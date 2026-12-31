@@ -563,9 +563,11 @@ async function researchDrawer() {
   body.innerHTML = list.map((p) =>
     '<div class="card" style="margin-bottom:var(--s3)"><div class="card-t"><h3>' + esc(p.title || p.paper_id) +
     '</h3><span class="sp"></span><span class="badge">' + esc(p.paper_id) + "</span></div>" +
-    '<div class="kv">' + kv("Technique", p.technique || "—") + kv("Feature", p.feature || "—") + "</div>" +
-    '<div class="btnrow" style="margin-top:var(--s3)"><button class="btn ghost sm" data-paper="' +
-    esc(p.paper_id) + '" type="button">Open paper</button></div></div>').join("");
+    '<div class="kv">' + kv("Source", p.source || p.origin || "—") +
+    (p.technique ? kv("Technique", p.technique) : "") + (p.feature ? kv("Feature", p.feature) : "") + "</div>" +
+    (/^https?:\/\//i.test(p.url || "")
+      ? '<div class="btnrow" style="margin-top:var(--s3)"><a class="btn ghost sm" target="_blank" rel="noopener noreferrer" href="' + esc(p.url) + '">Open paper</a></div>'
+      : (p.paper_id ? '<div class="btnrow"><button class="btn ghost sm" data-paper="' + esc(p.paper_id) + '" type="button">Open paper</button></div>' : "")) + '</div>').join("");
   els("[data-paper]", body).forEach((b) => {
     b.onclick = async () => {
       try {
@@ -610,7 +612,8 @@ PAGES.experiments = async function () {
     const mf = $("expModel").value, sf = $("expStatus").value, sort = $("expSort").value;
     let list = runs.filter((r) => {
       const m = (r.best && r.best.model) || "";
-      if (q && (r.run_id + " " + m).toLowerCase().indexOf(q) < 0) return false;
+      if (q && [r.run_id, m, (r.config || {}).experiment_id, (r.dataset || {}).name]
+        .join(" ").toLowerCase().indexOf(q) < 0) return false;
       if (mf && m !== mf) return false;
       if (sf && String(r.status || "").toLowerCase() !== sf) return false;
       return true;
@@ -640,8 +643,9 @@ PAGES.experiments = async function () {
           '<td class="mono">EXP-' + String(list.length - i).padStart(4, "0") +
           '<div class="hint mono" style="font-size:11px">' + esc(r.run_id) + "</div></td>" +
           "<td>" + esc(modelName((r.best && r.best.model) || "—")) + "</td>" +
-          '<td class="muted">' + esc(ds.target_column || "—") + ' <span class="hint">· ' + esc(nf(ds.rows)) + " rows</span></td>" +
-          '<td class="num">' + esc(num(r.best && r.best.target_metric)) + "</td>" +
+          '<td class="muted">' + esc(ds.name || ds.target_column || "—") + ' <span class="hint">· ' + esc(nf(ds.rows)) + " rows</span></td>" +
+          '<td class="num">' + esc(num(r.best && r.best.target_metric)) + '<div class="hint">' +
+            esc((r.config || {}).metric || "") + "</div></td>" +
           "<td>" + statusBadge(r.status) + "</td>" +
           '<td class="muted">' + esc(dur(durOf(r))) + "</td>" +
           '<td class="muted">' + esc(ago(r.started_at)) + "</td>" +
@@ -712,9 +716,11 @@ async function openDiagnostics(rid) {
     const rec = Object.entries(d.metrics_recomputed || {}).map((e) => kv(metricLabel(e[0]), num(e[1])));
     const sto = Object.entries(d.stored_metrics || {}).map((e) => kv(metricLabel(e[0]), num(e[1])));
     body.innerHTML =
-      '<p class="hint">Recomputed against the saved dataset snapshot, not an independent holdout set.</p>' +
-      '<div class="sect">' + sectHead("Recomputed") +
-      '<div class="kv">' + (rec.length ? rec.join("") : kv("—", "none")) + "</div></div>" +
+        (d.evidence_scope === "recorded_holdout"
+          ? '<p class="hint">' + esc((d.omitted || []).join(" ")) + '</p>'
+          : '<p class="hint">Recomputed against the saved dataset snapshot, not an independent holdout set.</p>' +
+            '<div class="sect">' + sectHead("Recomputed") +
+            '<div class="kv">' + (rec.length ? rec.join("") : kv("—", "none")) + "</div></div>") +
       '<div class="sect">' + sectHead("Stored") +
       '<div class="kv">' + (sto.length ? sto.join("") : kv("—", "none")) + "</div></div>" +
       (confusionMatrix(d.confusion_matrix)
@@ -788,6 +794,8 @@ PAGES.run = async function () {
   const roc = diag && diag.roc;
   const pr = diag && diag.pr;
   const taskType = (diag && diag.task_type) || ds.task_type || "";
+  const inputs = ((r.config || {}).experiment || {}).features || [];
+  const plainText = inputs.length === 1 && /^(text|sentence|message|review)$/i.test(inputs[0]);
 
   const panes = {
     overview:
@@ -814,7 +822,14 @@ PAGES.run = async function () {
         : emptyState("◎", "No metrics", r.error
           ? "Training failed before producing model metrics: " + r.error
           : "This run recorded no metrics.")) +
-        (diag ? '<p class="hint" style="margin-top:var(--s4)">Diagnostics are recomputed against the saved dataset snapshot, not an independent holdout set.</p>' : "") +
+        (Array.isArray(best.trials) && best.trials.length
+          ? '<div class="sect">' + sectHead("Validation trials") +
+            '<div class="kv">' + best.trials.map((trial) => kv(modelName(trial.model),
+              Object.entries(trial.metrics || {}).map(([key, value]) => metricLabel(key) + " " + num(value)).join(" · "))).join("") +
+            '</div></div><p class="hint">The main metrics above are from the held-out test split.</p>' : "") +
+        (diag ? '<p class="hint" style="margin-top:var(--s4)">' +
+          (diag.evidence_scope === "recorded_holdout" ? esc((diag.omitted || []).join(" "))
+            : 'Diagnostics are recomputed against the saved dataset snapshot, not an independent holdout set.') + '</p>' : "") +
         (conf
           ? '<div class="sect">' + sectHead("Confusion matrix") + '<div class="chartbox">' + confusionMatrix(conf) + "</div></div>"
           : taskType.toLowerCase().indexOf("regression") >= 0
@@ -849,7 +864,14 @@ PAGES.run = async function () {
       ? hbars(fi, { limit: 20 })
       : emptyState("⌗", "No feature importance", "The backend recorded none for this model."),
 
-    preds: pd && pd.classes
+    preds: (best.model_id
+      ? '<div class="sect">' + sectHead("Predict with saved model") +
+        '<p class="hint">' + (plainText ? 'Enter a sentence to classify.' :
+          'Enter a JSON array of rows with these inputs — ' + esc(inputs.join(", ") || "see model inputs")) + '</p>' +
+        '<textarea class="inp" id="predictRows" rows="4" aria-label="Prediction input rows"></textarea>' +
+        '<button class="btn pri" id="predictGo" type="button">Predict</button>' +
+        '<pre id="predictResult" aria-live="polite"></pre></div>' : "") +
+      (pd && pd.classes
       ? '<div class="sect">' + sectHead("Predicted class distribution") + '<div class="hbars">' +
         pd.classes.map((c, i) => {
           const v = (pd.counts || [])[i] || 0;
@@ -857,8 +879,8 @@ PAGES.run = async function () {
           return '<div class="hbar"><span class="hn">' + esc(c) + '</span><span class="ht"><i style="width:' +
             ((v / tot) * 100).toFixed(1) + '%"></i></span><span class="hv">' + esc(nf(v)) + "</span></div>";
         }).join("") + "</div></div>"
-      : emptyState("◌", "No prediction samples",
-          "The backend does not store individual predictions for this run."),
+      : best.model_id ? "" : emptyState("◌", "No prediction samples",
+          "The backend does not store individual predictions for this run.")),
 
     explain:
       '<div class="sect">' + sectHead("Feature importance") +
@@ -913,6 +935,24 @@ PAGES.run = async function () {
 
   host.innerHTML = TABS.map((t) =>
     '<div class="tabpane' + (t[0] === "overview" ? " on" : "") + '" data-pane="' + t[0] + '">' + panes[t[0]] + "</div>").join("");
+  const predictGo = el("#predictGo", host);
+  if (predictGo) {
+    const input = el("#predictRows", host), output = el("#predictResult", host);
+    if (!plainText) input.value = JSON.stringify([Object.fromEntries(inputs.map(c => [c, ""]))], null, 2);
+    predictGo.onclick = async () => {
+      try {
+        predictGo.disabled = true;
+        if (!input.value.trim()) throw new Error("Enter input for the saved model.");
+        const rows = plainText ? [{ [inputs[0]]: input.value.trim() }] : JSON.parse(input.value);
+        const result = await api("/models/" + best.model_id + "/predict", {
+          method: "POST", body: JSON.stringify({ rows }),
+        });
+        output.textContent = "Saved model " + result.model + " · " +
+          result.predictions.map(value => Array.isArray(value) ? value.join(", ") : String(value)).join("\n");
+      } catch (e) { output.textContent = e.message || "Prediction failed."; }
+      finally { predictGo.disabled = false; }
+    };
+  }
   els("[data-tab]", $("runTabs")).forEach((b) => {
     b.onclick = () => {
       els("[data-tab]", $("runTabs")).forEach((x) => x.classList.toggle("on", x === b));

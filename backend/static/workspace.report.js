@@ -70,7 +70,7 @@ PAGES.report = async function () {
   const r = d.run || {}, best = r.best || {}, ds = r.dataset || {};
   cache.run = d;
   try { diag = await api("/runs/" + rid + "/diagnostics"); cache.diag = diag; } catch (e) {}
-  try { rep = cache.report = await api("/projects/" + sel.projectId + "/report?format=json"); } catch (e) {}
+  try { rep = cache.report = await api("/projects/" + sel.projectId + "/report?format=json&run_id=" + encodeURIComponent(rid)); } catch (e) {}
 
   $("repName").textContent = best.model ? modelName(best.model) : (r.error ? "Failed run report" : "Model report");
   $("repMeta").textContent = [ds.target_column ? ds.target_column + " dataset" : null, nf(ds.rows) + " rows",
@@ -90,10 +90,17 @@ PAGES.report = async function () {
     const payload = rep || { run: d.run, artifacts: d.artifacts, diagnostics: diag };
     downloadText("model-report-" + rid + ".json", JSON.stringify(payload, null, 2), "application/json");
   };
-  $("repMdl").onclick = () => {
+  $("repMdl").onclick = async () => {
     if (!best.model_path) { toast("No trained model file was recorded for this run.", "err"); return; }
-    toast("Exporting the best model…", "ok", best.model_path);
-    window.open("/automl/export-best-model", "_blank", "noopener");
+    if (best.model_id) {
+      window.location.href = "/models/" + encodeURIComponent(best.model_id) + "/artifact";
+      return;
+    }
+    try {
+      const current = await api("/automl/state");
+      if ((current.run_context || {}).run_id !== rid) throw new Error("This legacy run is no longer active.");
+      window.location.href = "/automl/export-best-model";
+    } catch (e) { toast(e.message, "err"); }
   };
   $("repX").onclick = () => { location.hash = "#/projects/" + sel.projectId + "/reports"; };
 
@@ -137,7 +144,8 @@ PAGES.report = async function () {
       : "") + "</div>" +
 
     (diag
-      ? '<p class="hint">Diagnostics are recomputed against the saved dataset snapshot, not an independent holdout set.</p>'
+      ? '<p class="hint">' + (diag.evidence_scope === "recorded_holdout" ? esc((diag.omitted || []).join(" "))
+        : 'Diagnostics are recomputed against the saved dataset snapshot, not an independent holdout set.') + '</p>'
       : "") +
 
     (conf
@@ -246,19 +254,21 @@ PAGES.compare = function () {
 
   (async () => {
     let runs = [];
-    try { runs = cache.runs || (await api("/runs?project_id=" + sel.projectId + "&limit=100")).runs || []; }
+    const project = sel.projectId;
+    try { runs = (await api("/runs?project_id=" + project + "&limit=100")).runs || []; }
     catch (e) {
       host.innerHTML = errorState("Could not load runs", e.message, e);
       wireErrorBox(host, PAGES.compare);
       return;
     }
-    const usable = runs.filter((r) => r.best && r.best.metrics);
+    if (project !== sel.projectId) return;
+    cache.runs = runs;
+    const usable = runs.filter((r) => r.best && Object.keys(r.best.metrics || {}).length);
     if (!usable.length) {
       host.innerHTML = emptyState("⇄", "Nothing to compare",
         "Comparison needs at least one completed run with recorded metrics.");
       return;
     }
-    if (cache.runs) { /* keep */ } else { cache.runs = runs; }
 
     /* named `picked`, not `sel`: a `sel` here would shadow the global state
        object and put line 208's sel.projectId into the temporal dead zone. */
@@ -307,12 +317,12 @@ PAGES.compare = function () {
           return '<label class="check' + (picked[r.run_id] ? " on" : "") + '" data-cmp="' + esc(r.run_id) + '">' +
             '<input type="checkbox"' + (picked[r.run_id] ? " checked" : "") + ' aria-label="Compare ' + esc(modelName(b.model || r.run_id)) + '" />' +
             "<span><span class=\"cn\">" + esc(modelName(b.model || "—")) + '</span><br /><span class="cd">' +
-            esc((r.best.metrics && Object.keys(r.best.metrics)[0]) || "no metrics") + " " +
+            esc((r.config && r.config.metric) || "Target metric") + " " +
             esc(num(b.target_metric)) + " · " + esc(r.run_id) + "</span></span></label>";
         }).join("") + "</div></div>" +
 
         (chosen.length
-          ? '<div class="sect">' + sectHead("Metric comparison",
+          ? '<div class="sect">' + sectHead("Run metrics",
               '<button class="btn ghost sm" id="cmpClear" type="button">Clear selection</button>') +
             '<div class="tbl-wrap"><div class="tbl-scroll"><table class="tbl"><thead><tr><th>Model</th>' +
             metricKeys.map((k) => "<th>" + esc(metricLabel(k)) + "</th>").join("") +
@@ -322,6 +332,14 @@ PAGES.compare = function () {
             "the choice is yours.</p></div>"
           : emptyState("⇄", "Nothing selected", "Tick at least one run above to compare.")) +
 
+        chosen.filter(r => r.best.trials && r.best.trials.length).map(r =>
+          '<div class="sect">' + sectHead("Validation trials · " + esc(r.run_id)) +
+          '<p class="hint">The selected model’s held-out score appears above. These trials used the validation split.</p>' +
+          '<div class="tbl-scroll"><table class="tbl"><thead><tr><th>Model</th>' +
+          metricKeys.map(k => "<th>" + esc(metricLabel(k)) + "</th>").join("") +
+          "</tr></thead><tbody>" + r.best.trials.map(t => "<tr><td>" + esc(modelName(t.model)) +
+            "</td>" + metricKeys.map(k => '<td class="num">' + esc(num((t.metrics || {})[k])) + "</td>").join("") +
+            "</tr>").join("") + "</tbody></table></div></div>").join("") +
         (chosen.length >= 2
           ? '<div class="sect"><div class="btnrow">' +
             '<button class="btn" id="cmpRep" type="button"><i aria-hidden="true">✎</i> Open first report</button>' +

@@ -47,6 +47,7 @@ const titleCase = (s) => String(s || "").replace(/[_-]+/g, " ").replace(/\b\w/g,
 
 async function api(path, opts) {
   const res = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts || {}));
+  if (res.status === 401) { location.replace("/auth/login"); throw new Error("Sign in again."); }
   const txt = await res.text();
   let data = {};
   try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = { detail: txt }; }
@@ -65,25 +66,76 @@ function showLLMProviderDetails(status) {
   const activeProvider = status.active_provider || status.provider || "unknown";
   const activeModel = status.active_model || status.model;
   const options = Array.isArray(status.provider_options) ? status.provider_options : [];
+  const groqModels = Array.isArray(status.groq_models) ? status.groq_models : [];
+  const groq = options.find((item) => item.provider === "groq");
+  const selectedGroqModel = activeProvider === "groq" ? activeModel : (groq && groq.model);
   const rows = options.map((item) => {
     const isActive = item.provider === activeProvider;
     let readiness = item.configured ? "Configured" : "Needs setup";
-    if (item.provider === "ollama" && item.configured && item.reachable === false) readiness = "Configured · not reachable";
-    if (isActive) readiness += " · in use";
+    if (item.configured && item.reachable === false) readiness = "Configured · unreachable";
+    if (item.reachable === true) readiness = "Reachable";
+    if (isActive) readiness += " · selected";
     const missing = Array.isArray(item.missing) && item.missing.length
       ? '<div class="provider-missing">Missing: ' + item.missing.map(esc).join(", ") + "</div>"
       : "";
     const model = item.model ? '<div class="provider-model">Model: ' + esc(item.model) + "</div>" : "";
+    const button = item.provider === "groq" ? "" : '<button type="button" class="btn sm provider-select" data-provider="' +
+      esc(item.provider) + '" data-model="' + esc(item.model || "") + '"' + (!item.configured ? " disabled" : "") +
+      '>Use ' + esc(titleCase(item.provider)) + '</button>';
     return '<div class="provider-status-item"><div><strong>' + esc(titleCase(item.provider)) +
-      '</strong><span class="provider-readiness">' + esc(readiness) + "</span></div>" + model + missing + "</div>";
+      '</strong><span class="provider-readiness">' + esc(readiness) + "</span></div>" + model + missing + button + "</div>";
   }).join("");
+  const modelOptions = groqModels.map((item) => '<option value="' + esc(item.id) + '"' +
+    (item.id === selectedGroqModel ? " selected" : "") + ">" + esc(item.label) + " · " + esc(item.id) + "</option>").join("");
+  const groqSwitcher = groqModels.length
+    ? '<section class="groq-switcher" aria-labelledby="groqSwitchTitle">' +
+      '<h4 id="groqSwitchTitle">Switch Groq model</h4>' +
+      '<p>Choose a chat model from Groq’s free plan list. Switching applies immediately until the backend restarts.</p>' +
+      '<label class="sr" for="groqModelChoice">Groq chat model</label>' +
+      '<div class="groq-switch-controls"><select class="inp" id="groqModelChoice">' + modelOptions + '</select>' +
+      '<button class="btn pri sm" id="groqModelApply" type="button"' + (!groq || !groq.configured ? " disabled" : "") +
+      '>Use model</button></div>' +
+      '<div class="provider-missing" id="groqModelMessage" role="status">' +
+      (groq && groq.configured ? "Select a Groq model and click Use model. Availability depends on your account and quota." :
+        "Add GROQ_API_KEY to backend/.env and restart the backend to enable Groq.") + '</div></section>'
+    : "";
   const body = '<p>Chat is currently using <strong>' + esc(titleCase(activeProvider)) +
     (activeModel ? " · " + esc(activeModel) : "") + "</strong>.</p>" +
     (rows ? '<div class="provider-status-list">' + rows + "</div>" : "") +
-    '<p>To use Cloudflare or Groq, add the listed values to <code>backend/.env</code>, set ' +
-    '<code>LLM_PROVIDER=cloudflare</code> or <code>LLM_PROVIDER=groq</code>, then restart the backend. ' +
-    "Provider credentials stay on the server and are never displayed here.</p>";
+    groqSwitcher +
+    '<p>Local runs and deterministic tasks require no AI key. Hosted AI is optional for research and chat; ' +
+    'prompts, conversation and relevant workspace context may be sent to the chosen provider. Free quota depends on your account and can change. ' +
+    'Use a free-only account; the app cannot verify billing or remaining quota. No automatic fallback or paid upgrade is enabled.</p>' +
+    '<label><input type="checkbox" id="cloudProviderConsent"> I approve cloud data sharing and have confirmed free-only account access.</label>' +
+    '<div id="providerSelectMessage" role="status"></div>' +
+    '<p>Credentials stay server-side. Configure NVIDIA_API_KEY and NVIDIA_MODEL, or the listed provider settings, then restart. ' +
+    'The workspace starts in Local mode after a restart. Select a hosted provider again when needed.</p>';
   modal("AI provider setup", body, [{ label: "Close", kind: "pri", value: true }]);
+  async function useProvider(provider, model, button, message) {
+    const cloud = ["cloudflare", "groq", "nvidia"].includes(provider);
+    const consent = $("cloudProviderConsent");
+    if (cloud && (!consent || !consent.checked)) {
+      message.textContent = "Confirm cloud data sharing and free-only access first.";
+      return;
+    }
+    button.disabled = true;
+    message.textContent = "Switching to " + (model || provider) + "…";
+    try {
+      await post("/llm/select", { provider, model, cloud_consent: cloud && consent.checked });
+      message.textContent = "Using " + (model || provider) + " for new chat turns.";
+      if (consent) consent.checked = false;
+      refreshLLMStatus(true);
+    } catch (error) {
+      message.textContent = error.message || "Could not switch provider.";
+    } finally {
+      button.disabled = false;
+    }
+  }
+  els(".provider-select").forEach((button) => button.addEventListener("click", () =>
+    useProvider(button.dataset.provider, button.dataset.model, button, $("providerSelectMessage"))));
+  const applyButton = $("groqModelApply");
+  if (applyButton) applyButton.addEventListener("click", () =>
+    useProvider("groq", $("groqModelChoice").value, applyButton, $("groqModelMessage")));
 }
 
 async function refreshLLMStatus(showDetails = false) {
@@ -121,6 +173,11 @@ async function refreshLLMStatus(showDetails = false) {
       detail += reachable.streaming ? ". Response streaming supported." : ". Response streaming unavailable.";
       if (fallbackActive) detail += " A configured fallback is active.";
       else if (fallbackReady) detail += " The primary is unavailable; this configured fallback is ready.";
+    } else if (status.configured && status.reachable == null &&
+        ["cloudflare", "groq", "nvidia"].includes(status.provider)) {
+      state = "warn";
+      text = "AI · " + titleCase(status.provider);
+      detail = "Selected and configured; live availability and free quota are not checked automatically.";
     } else if (configured.length) {
       state = "bad";
       text = "AI · Not ready";
@@ -128,7 +185,7 @@ async function refreshLLMStatus(showDetails = false) {
     } else {
       state = "bad";
       text = "AI · Setup needed";
-      detail = "Add Cloudflare or Groq free-tier credentials/model, or start local Ollama.";
+      detail = "Configure Cloudflare, Groq or NVIDIA free-tier access, or start local Ollama.";
     }
     if (status.last_error) detail += " Last issue: " + status.last_error + ".";
     badge.className = "pill llm-pill " + state;
@@ -690,7 +747,18 @@ function connectWS() {
   const ws = new WebSocket(proto + "://" + location.host + "/ws/automl" + scope);
   ws.onmessage = (e) => { try { onEvent(JSON.parse(e.data)); } catch (err) {} };
   ws.onclose = () => {
-    setTimeout(() => { if (window.ws === ws) connectWS(); }, 2200);
+    if (window.ws === ws && $("sendBtn").disabled && window.chatViaSocket) {
+      setAgentThinking(false);
+      addMsg("sys", "Connection interrupted. Check Experiments or reopen this session before sending the goal again.");
+    }
+    setTimeout(async () => {
+      if (window.ws !== ws) return;
+      try {
+        const status = await fetch("/auth/status", { cache: "no-store" }).then(r => r.json());
+        if (!status.authenticated) { location.replace("/auth/login"); return; }
+      } catch (e) {}
+      if (window.ws === ws) connectWS();
+    }, 2200);
   };
   window.ws = ws;
   window.wsScope = sel.projectId;
@@ -707,6 +775,8 @@ function paintLink() {
 const mine = (ev) => !!(sel.projectId && ev && ev.project_id === sel.projectId);
 
 function onEvent(m) {
+  if (["chat_progress", "chat_delta", "chat_response"].includes(m.type) &&
+      ((m.project_id && !mine(m)) || (m.session_id && m.session_id !== sel.sessionId))) return;
   if (m.type === "snapshot") { applySnapshot(m.data); return; }
   if (m.type === "ack") {
     if (m.status === "error") setAgentThinking(false);
@@ -744,21 +814,11 @@ function onEvent(m) {
     }
     window.chatStreamNode = null;
     window.chatStreamText = "";
-    if (node) {
-      // Label how the reply was produced so a deterministic fallback is never
-      // mistaken for an LLM answer, and surface provider failures honestly.
-      const source = m.source || "assistant";
-      const badge = source === "llm"
-        ? '<span class="src-badge llm" title="Composed by the configured LLM provider">LLM</span>'
-        : '<span class="src-badge" title="Built-in assistant (no LLM provider configured, or it was unavailable)">built-in</span>';
-      const who = node.querySelector(".who");
-      if (who) who.insertAdjacentHTML("beforeend", badge);
-      if (m.provider_error) {
-        const sys = document.createElement("div");
-        sys.className = "sysline";
-        sys.textContent = "Provider unavailable — using the built-in assistant. " + m.provider_error;
-        node.appendChild(sys);
-      }
+    if (node && m.provider_error) {
+      const sys = document.createElement("div");
+      sys.className = "sysline";
+      sys.textContent = "Provider unavailable — using the built-in assistant. " + m.provider_error;
+      node.appendChild(sys);
     }
     drawerNote(m.text, m.agent || "assistant");
     suggestFor(m.text);
@@ -1021,6 +1081,15 @@ async function selectProject(id) {
 
 window.addEventListener("hashchange", () => { render(); });
 
+// A restored browser-history page must not expose a revoked owner session.
+window.addEventListener("pageshow", async (event) => {
+  if (!event.persisted) return;
+  try {
+    const status = await fetch("/auth/status", { cache: "no-store" }).then(r => r.json());
+    if (!status.authenticated) location.replace("/auth/login");
+  } catch (e) { location.replace("/auth/login"); }
+});
+
 /* --------------------------------------------------------- projects page */
 
 PAGES.projects = async function () {
@@ -1069,7 +1138,7 @@ async function newProjectDialog() {
     <div class="field">
       <label class="lbl" for="npDesc">What are you building? <span class="opt">optional</span></label>
       <textarea class="inp" id="npDesc" placeholder="Predict which customers will churn this month."></textarea>
-      <div class="help">The agent uses this as its starting goal.</div>
+      <div class="help">Include the outcome and any constraints. In chat, choose Research and train when you’re ready.</div>
     </div>`, [
     { label: "Cancel", kind: "ghost", value: null },
     { label: "Create project", kind: "pri", value: "go" },
@@ -1128,9 +1197,8 @@ PAGES.home = function () {
     try { evaluation = await api("/projects/" + sel.projectId + "/evaluation"); } catch (e) {}
     const ds = (ctx && ctx.dataset) || {};
     const best = ctx && ctx.best_model;
-    const live = currentDataset();
+    const live = ds.rows ? ds : currentDataset();
     const cards = [
-      /* rows live on the live table, not on ctx.dataset — show the truth */
       ["Dataset", live.rows ? nf(live.rows) + " rows" : "none yet",
         live.source ? titleCase(live.source) : (ds.source ? titleCase(ds.source) : "no source yet"), "▤"],
       ["Target", live.target_column || ds.target_column || ctx.target || "—",
@@ -1148,6 +1216,8 @@ PAGES.home = function () {
             "◆", trend.length + " recorded runs, oldest → newest", trend)
         : "");
     const recent = runs.slice(0, 5);
+    const completedWorkflow = runs.find(r => r.status === "done" && r.best &&
+      r.config && r.config.source === "research_workflow");
     const decisions = (ctx && ctx.decisions) || [];
     host.innerHTML = `
       <div class="sect"><div class="kpis">${cardHtml}</div></div>
@@ -1156,11 +1226,14 @@ PAGES.home = function () {
           '<a class="btn sm" href="/projects/' + esc(sel.projectId) + '/export.zip" download><i aria-hidden="true">↓</i> Export project ZIP</a>')}
         <div class="card">
           <div class="row" style="align-items:center;gap:var(--s3)">
-            <strong>${brief.can_start ? "Brief approved" : brief.ready ? "Ready for your review" : "Discovery in progress"}</strong>
+            <strong>${completedWorkflow ? "Research experiment completed" : brief.can_start ? "Brief approved" : brief.ready ? "Ready for your review" : "Discovery in progress"}</strong>
             <span class="sp"></span>
             <a class="btn pri sm" href="#/projects/${esc(sel.projectId)}/chat">${brief.can_start ? "Discuss project" : "Continue discussion"}</a>
           </div>
-          ${brief.missing && brief.missing.length
+          ${completedWorkflow
+            ? '<p class="muted" style="margin-top:var(--s3)"><a href="#/projects/' + esc(sel.projectId) +
+              '/runs/' + esc(completedWorkflow.run_id) + '">View metrics and predict with the saved model</a></p>'
+            : brief.missing && brief.missing.length
             ? '<p class="muted" style="margin:var(--s3) 0 0">Still needed: ' +
               brief.missing.map((item) => esc(item)).join(" · ") + "</p>"
             : '<p class="muted" style="margin:var(--s3) 0 0">Your project data, discussion, reports, and available run artifacts can be downloaded together as a ZIP.</p>'}

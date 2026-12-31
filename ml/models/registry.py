@@ -33,12 +33,26 @@ from lightgbm import LGBMClassifier, LGBMRegressor
 warnings.filterwarnings("ignore")
 
 
+# scikit-learn 1.10 replaced C with reciprocal alpha and removed penalty/n_jobs.
+# Keep the same L2/lbfgs candidates on both older and newer supported estimators.
+_LOGISTIC_PARAMS = LogisticRegression().get_params()
+_LOGISTIC_GRID = {"solver": ["lbfgs"]}
+if "alpha" in _LOGISTIC_PARAMS:
+    _LOGISTIC_GRID["alpha"] = [100.0, 10.0, 1.0, 0.1]
+else:
+    _LOGISTIC_GRID["C"] = [0.01, 0.1, 1, 10]
+if "penalty" in _LOGISTIC_PARAMS:
+    _LOGISTIC_GRID["penalty"] = ["l2"]
+else:
+    _LOGISTIC_GRID["l1_ratio"] = [0.0]
+
+
 MODEL_REGISTRY = {
     "classification": {
         "logistic_regression": {
             "model": LogisticRegression,
-            "default_params": {"max_iter": 1000, "random_state": 42, "n_jobs": -1},
-            "param_grid": {"C": [0.01, 0.1, 1, 10], "penalty": ["l2"], "solver": ["lbfgs"]},
+            "default_params": {"max_iter": 1000, "random_state": 42, "solver": "lbfgs"},
+            "param_grid": _LOGISTIC_GRID,
         },
         "random_forest": {
             "model": RandomForestClassifier,

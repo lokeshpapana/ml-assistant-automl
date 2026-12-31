@@ -339,7 +339,7 @@ def test_request_timeout_is_sanitized(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _TimeoutClient)
     provider = GroqProvider("SECRET", "free-model", max_retries=0)
 
-    with pytest.raises(LLMProviderError, match="network unavailable") as exc:
+    with pytest.raises(LLMProviderError, match=r"groq ReadTimeout after \d+\.\ds") as exc:
         asyncio.run(provider.chat_async([{"role": "user", "content": "hi"}]))
     assert "SECRET" not in str(exc.value)
 
@@ -462,12 +462,12 @@ def test_failed_website_action_summary_does_not_claim_success():
 
 
 def test_status_endpoint_and_workspace_badge_are_credential_free(monkeypatch):
-    from fastapi.testclient import TestClient
+    from conftest import authenticated_test_client
 
     from backend.main import app
 
     monkeypatch.setenv("GROQ_API_KEY", "DO_NOT_RETURN_THIS")
-    with TestClient(app) as client:
+    with authenticated_test_client(app) as client:
         response = client.get("/llm/status")
         workspace = client.get("/workspace")
         core = client.get("/static/workspace.core.js")
@@ -483,8 +483,53 @@ def test_status_endpoint_and_workspace_badge_are_credential_free(monkeypatch):
     assert "refreshLLMStatus" in core.text
 
 
+def test_workspace_can_switch_between_allowed_free_groq_chat_models(monkeypatch):
+    from conftest import authenticated_test_client
+
+    from backend.api import automl
+    from backend.config import settings
+    from backend.main import app
+
+    monkeypatch.setattr(settings, "groq_api_key", "test-only-key")
+    monkeypatch.setattr(automl, "_runtime_llm_selection", None)
+    monkeypatch.setattr(automl, "_website_agent", None)
+    with authenticated_test_client(app) as client:
+        response = client.post(
+            "/llm/select",
+            json={"provider": "groq", "model": "openai/gpt-oss-20b", "cloud_consent": True},
+        )
+        status = client.get("/llm/status").json()
+        rejected = client.post(
+            "/llm/select",
+            json={"provider": "groq", "model": "llama-3.3-70b-versatile"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "openai/gpt-oss-20b"
+    assert status["provider"] == "groq"
+    assert status["model"] == "openai/gpt-oss-20b"
+    assert rejected.status_code == 400
+
+
+def test_groq_model_switch_explains_missing_api_key(monkeypatch):
+    from conftest import authenticated_test_client
+
+    from backend.config import settings
+    from backend.main import app
+
+    monkeypatch.setattr(settings, "groq_api_key", "")
+    with authenticated_test_client(app) as client:
+        response = client.post(
+            "/llm/select",
+            json={"provider": "groq", "model": "openai/gpt-oss-120b"},
+        )
+
+    assert response.status_code == 409
+    assert "GROQ_API_KEY" in response.json()["detail"]
+
+
 def test_websocket_chat_streams_progress_delta_and_final_text(monkeypatch):
-    from fastapi.testclient import TestClient
+    from conftest import authenticated_test_client
 
     from backend.api import automl
     from backend.main import app
@@ -498,8 +543,8 @@ def test_websocket_chat_streams_progress_delta_and_final_text(monkeypatch):
         return "Hello there"
 
     monkeypatch.setattr(automl, "_website_agent_turn", _fake_turn)
-    with TestClient(app) as client:
-        with client.websocket_connect("/ws/automl?project_id=none") as socket:
+    with authenticated_test_client(app) as client:
+        with client.websocket_connect("ws://127.0.0.1/ws/automl?project_id=none") as socket:
             assert socket.receive_json()["type"] == "snapshot"
             socket.send_json({"event": "chat", "message": "Say hello"})
             events = []
@@ -514,5 +559,5 @@ def test_websocket_chat_streams_progress_delta_and_final_text(monkeypatch):
 
 
 def test_factory_rejects_paid_provider_names():
-    with pytest.raises(ValueError, match="Cloudflare, Groq, Ollama, or local"):
+    with pytest.raises(ValueError, match="Cloudflare, Groq, NVIDIA, Ollama, or local"):
         get_llm(provider_override="openai")

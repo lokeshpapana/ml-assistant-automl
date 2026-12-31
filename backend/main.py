@@ -2,6 +2,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from backend.api import (
+    auth,
     automl,
     dataset_acquisition,
     datasets,
@@ -13,10 +14,10 @@ from backend.api import (
     runs,
     sessions,
 )
+from backend.auth import OwnerAuthMiddleware
 from backend.config import settings
 from backend.database import close_db, init_db
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -46,14 +47,8 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origins,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
+app.add_middleware(OwnerAuthMiddleware)
+app.include_router(auth.router)
 app.include_router(projects.router)
 app.include_router(sessions.router)
 app.include_router(datasets.router)

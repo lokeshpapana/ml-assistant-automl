@@ -41,6 +41,7 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, StrictBool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(tags=["automl"])
@@ -63,7 +64,7 @@ async def start_automl(
     """
     ctx = extract_run_context(body)
     validated = await validate_run_context(ctx["project_id"], ctx["session_id"], db)
-    config = dict(ctx["config"])
+    config = {key: value for key, value in ctx["config"].items() if key not in ("project_id", "session_id")}
     if validated["project_id"]:
         config["project_id"] = validated["project_id"]
     if validated["session_id"]:
@@ -109,15 +110,9 @@ async def chat_with_interviewer(
     session_id = body.get("session_id")
 
     if project_id or session_id:
-        try:
-            validated = await validate_run_context(project_id, session_id, db)
-            project_id = validated.get("project_id") or project_id
-            session_id = validated.get("session_id") or session_id
-        except HTTPException:
-            # Keep chat available for an unscoped request, but never attach an
-            # invalid id to persistent project/session history.
-            project_id = None
-            session_id = None
+        validated = await validate_run_context(project_id, session_id, db)
+        project_id = validated["project_id"]
+        session_id = validated["session_id"]
     await db.close()
 
     from backend.llm_usage import LLMRateLimitExceeded, llm_usage_guard
@@ -145,10 +140,11 @@ async def llm_status(check_health: bool = Query(False)) -> dict:
     """Return provider/model health and in-process usage without credentials."""
     import asyncio
 
-    from backend.agents.llm import get_llm
+    from backend.agents.llm import GROQ_FREE_CHAT_MODELS, NVIDIA_FREE_CHAT_MODELS
 
-    provider = get_llm()
-    status = await asyncio.to_thread(provider.status, check_health=check_health)
+    provider = _website_agent.llm if _website_agent is not None else _get_runtime_llm()
+    # Status is configuration-only for hosted providers; no automatic API traffic.
+    status = await asyncio.to_thread(provider.status, check_health=check_health and provider.name in {"local", "ollama"})
     statuses = {item.get("provider"): item for item in status.get("providers", [])}
     cloudflare_missing = [
         name for name, value in (
@@ -160,7 +156,12 @@ async def llm_status(check_health: bool = Query(False)) -> dict:
     groq_missing = [
         name for name, value in (
             ("GROQ_API_KEY", settings.groq_api_key),
-            ("GROQ_MODEL", settings.groq_model),
+        ) if not value
+    ]
+    nvidia_missing = [
+        name for name, value in (
+            ("NVIDIA_API_KEY", settings.nvidia_api_key),
+            ("NVIDIA_MODEL (supported catalog ID)", settings.nvidia_model in NVIDIA_FREE_CHAT_MODELS),
         ) if not value
     ]
     ollama_missing = [
@@ -173,14 +174,23 @@ async def llm_status(check_health: bool = Query(False)) -> dict:
         {
             "provider": "cloudflare",
             "configured": not cloudflare_missing,
+            "reachable": statuses.get("cloudflare", {}).get("reachable"),
             "model": settings.cloudflare_model or None,
             "missing": cloudflare_missing,
         },
         {
             "provider": "groq",
             "configured": not groq_missing,
-            "model": settings.groq_model or None,
+            "reachable": statuses.get("groq", {}).get("reachable"),
+            "model": status.get("model") if status.get("provider") == "groq" else settings.groq_model or None,
             "missing": groq_missing,
+        },
+        {
+            "provider": "nvidia",
+            "configured": not nvidia_missing,
+            "reachable": statuses.get("nvidia", {}).get("reachable"),
+            "model": settings.nvidia_model if settings.nvidia_model in NVIDIA_FREE_CHAT_MODELS else None,
+            "missing": nvidia_missing,
         },
         {
             "provider": "ollama",
@@ -196,11 +206,80 @@ async def llm_status(check_health: bool = Query(False)) -> dict:
         if key not in {"api_key", "token", "account_id"}
     }
     safe_status["provider_options"] = provider_options
+    safe_status["groq_models"] = list(GROQ_FREE_CHAT_MODELS)
     return safe_status
+
+
+class LLMSelection(BaseModel):
+    provider: str
+    model: str = ""
+    cloud_consent: StrictBool = False
+
+
+@router.post("/llm/select")
+async def select_llm(body: LLMSelection) -> dict:
+    """Select a provider explicitly for the owner workspace, never send a probe."""
+    global _runtime_llm_selection
+
+    from backend.agents.llm import GROQ_FREE_CHAT_MODELS, NVIDIA_FREE_CHAT_MODELS, get_llm
+
+    provider = body.provider.strip().lower()
+    model = body.model.strip()
+    allowed_models = {
+        "groq": {item["id"] for item in GROQ_FREE_CHAT_MODELS},
+        "cloudflare": {settings.cloudflare_model},
+        "nvidia": {settings.nvidia_model} & set(NVIDIA_FREE_CHAT_MODELS),
+        "ollama": {settings.ollama_model},
+        "local": {""},
+    }
+    if provider not in allowed_models:
+        raise HTTPException(status_code=400, detail="Choose a listed provider.")
+    if provider == "nvidia" and not settings.nvidia_api_key:
+        raise HTTPException(status_code=409, detail="Add NVIDIA_API_KEY to the server configuration and restart.")
+    if provider == "nvidia" and settings.nvidia_model not in NVIDIA_FREE_CHAT_MODELS:
+        raise HTTPException(status_code=409, detail="Configure NVIDIA_MODEL with a supported NVIDIA catalog ID and restart.")
+    if provider == "cloudflare" and not all((settings.cloudflare_account_id, settings.cloudflare_api_token, settings.cloudflare_model)):
+        raise HTTPException(status_code=409, detail="Configure CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN and CLOUDFLARE_MODEL, then restart.")
+    if provider == "groq" and not settings.groq_api_key:
+        raise HTTPException(status_code=409, detail="Groq is not configured yet. Add GROQ_API_KEY to backend/.env, then restart the backend.")
+    if model not in allowed_models[provider]:
+        raise HTTPException(status_code=400, detail="Choose a listed or exactly configured model.")
+    if provider in {"groq", "cloudflare", "nvidia"} and not body.cloud_consent:
+        raise HTTPException(status_code=400, detail="Confirm cloud data sharing and free-quota-only usage before selecting.")
+    selected_llm = get_llm(provider_override=provider, model_override=model, allow_fallback=False)
+    if not selected_llm.available():
+        raise HTTPException(status_code=409, detail="Provider is not configured.")
+    with _runtime_llm_lock:
+        _runtime_llm_selection = {"provider": provider, "model": model}
+        if _website_agent is not None:
+            _website_agent.llm = selected_llm
+    return {
+        "provider": provider,
+        "model": model or None,
+        "message": f"{provider} selected for this running workspace.",
+        "persists_across_restart": False,
+    }
 
 
 _website_agent = None
 _website_agent_lock = Lock()
+_runtime_llm_lock = Lock()
+_runtime_llm_selection: dict[str, str] | None = None
+
+
+def _get_runtime_llm():
+    """Build the configured LLM, honoring a model selected in the workspace UI."""
+    from backend.agents.llm import get_llm
+
+    with _runtime_llm_lock:
+        selection = dict(_runtime_llm_selection) if _runtime_llm_selection else None
+    if selection:
+        return get_llm(
+            provider_override=selection["provider"],
+            model_override=selection["model"],
+            allow_fallback=False,
+        )
+    return get_llm(provider_override="local")
 
 
 def _get_website_agent():
@@ -211,7 +290,7 @@ def _get_website_agent():
         if _website_agent is None:
             from backend.agents.website_agent import WebsiteAgent
 
-            _website_agent = WebsiteAgent()
+            _website_agent = WebsiteAgent(llm=_get_runtime_llm())
     return _website_agent
 
 
@@ -331,6 +410,13 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict:
         raise
     orch = get_orchestrator()
     orch.upload_path = str(dest)
+    # Also load into the central single-source-of-truth store so that chat
+    # without a project/session can still see the dataset via
+    # /automl/dataset-preview and _dataset_context(None).
+    try:
+        orch.store.load_path(dest)
+    except Exception:  # noqa: BLE001 - store load is best-effort; upload still succeeds
+        pass
     return {
         "status": "uploaded",
         "path": str(dest),
@@ -604,6 +690,10 @@ async def automl_websocket(ws: WebSocket) -> None:
                                 {"type": "ack", "status": "error", "detail": exc.detail, "code": exc.status_code}
                             )
                             continue
+                    if not all_projects and project_id != filter_project:
+                        await ws.send_json({"type": "ack", "status": "error",
+                                            "detail": "Project does not match this socket.", "code": 400})
+                        continue
                     from backend.llm_usage import LLMRateLimitExceeded, llm_usage_guard
 
                     identity = llm_usage_guard.key(
@@ -656,7 +746,7 @@ async def automl_websocket(ws: WebSocket) -> None:
                             "type": "chat_response",
                             "role": "agent",
                             "agent": "assistant",
-                            "source": "llm",
+                            "source": "workspace",
                             "text": reply,
                             "project_id": project_id,
                             "session_id": session_id,
@@ -668,6 +758,10 @@ async def automl_websocket(ws: WebSocket) -> None:
                     # an error ack and start nothing (never kill the socket).
                     message = await _validate_ws_start(message, ws)
                     if message is None:
+                        continue
+                    if not all_projects and message.get("project_id") != filter_project:
+                        await ws.send_json({"type": "ack", "status": "error",
+                                            "detail": "Project does not match this socket.", "code": 400})
                         continue
                 result = await asyncio.to_thread(orch.handle_message, message)
                 if result:
@@ -706,10 +800,13 @@ async def _validate_ws_start(message: dict, ws: WebSocket) -> dict | None:
         )
         return None
     message = dict(message)
-    if validated["project_id"]:
-        message["project_id"] = validated["project_id"]
-    if validated["session_id"]:
-        message["session_id"] = validated["session_id"]
+    config = {key: value for key, value in ctx["config"].items() if key not in ("project_id", "session_id")}
+    for key in ("project_id", "session_id"):
+        message.pop(key, None)
+        if validated[key]:
+            message[key] = validated[key]
+            config[key] = validated[key]
+    message["config"] = config
     if validated["project_id"]:
         from backend import runlog
 

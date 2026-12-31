@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>AutoML Workspace</title>
-<link rel="stylesheet" href="/static/workspace.css?v=chat-layout-20261220" />
+<link rel="stylesheet" href="/static/workspace.css?v=goal-results-v4" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237C6CFF'/%3E%3Ctext x='16' y='23' font-size='19' text-anchor='middle' fill='%23fff' font-family='sans-serif'%3E%E2%9C%A6%3C/text%3E%3C/svg%3E" />
 </head>
 <body>
@@ -34,6 +34,7 @@
     <span class="hdr-spacer"></span>
 
     <div class="hdr-right">
+      <form action="/auth/logout" method="post"><button class="btn sm" type="submit">Sign out</button></form>
       <span class="pill" id="runPill" title="Current run status">
         <span class="dot" aria-hidden="true"></span><span id="runPillT">Idle</span>
       </span>
@@ -106,9 +107,7 @@
       <section class="page" id="v-chat" aria-label="Chat">
         <div class="phead">
           <div class="phead-txt">
-            <div class="phead-eyebrow">Workspace</div>
             <h1>Chat</h1>
-            <p>Describe your task in plain language. The agent asks only what it genuinely needs.</p>
           </div>
           <div class="phead-act">
             <select class="inp" id="sessionSel" aria-label="Chat session" style="width:auto;min-width:190px"></select>
@@ -120,19 +119,20 @@
         <div class="chatwrap">
           <div id="chatHero" class="chat-hero">
             <div class="chat-hero-mark" aria-hidden="true">✦</div>
-            <h2>What would you like to do?</h2>
-            <p>Ask questions or manage projects, data, experiments, models, and reports. I’ll ask for missing details and explain each action.</p>
+            <h2>What should the model predict?</h2>
+            <p>Describe the goal and any constraints. I’ll look for research and data, compare models and test the best one on held-out examples.</p>
+            <div id="chatGoal" hidden></div>
             <div class="sugs" id="chatSugs" style="margin-bottom:0"></div>
           </div>
           <div class="chat-scroll" id="chatScroll">
             <div class="thread" id="chatThread" aria-live="polite"></div>
             <div class="sugs chat-quick-actions" id="chatSugs2"></div>
           </div>
-          <div class="typing" id="chatTyping"><span class="ticks"><i></i><i></i><i></i></span><span class="typing-label">workspace agent working…</span></div>
+          <div class="typing" id="chatTyping" role="status"><span class="ticks"><i></i><i></i><i></i></span><span class="typing-label">Reviewing your request…</span></div>
           <div class="composer-wrap" id="chatComposerWrap">
             <div class="composer">
               <label class="sr" for="chatInput">Message the workspace agent</label>
-              <textarea id="chatInput" rows="1" placeholder="Ask or instruct the workspace agent…" autocomplete="off"></textarea>
+              <textarea id="chatInput" rows="1" placeholder="Describe a model to build, or ask about this project…" autocomplete="off"></textarea>
               <div class="composer-f">
                 <button class="chip" id="chipAttach" type="button" aria-label="Attach dataset" title="Attach dataset"><i aria-hidden="true">⊕</i> <span>Attach dataset</span></button>
                 <button class="chip" id="chipMetric" type="button" aria-label="Choose metric" title="Choose metric"><i aria-hidden="true">◎</i> <span>Choose metric</span></button>
@@ -436,12 +436,12 @@
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <script src="/static/workspace.thinking.js"></script>
-<script src="/static/workspace.core.js?v=agent-chat-20261218"></script>
+<script src="/static/workspace.core.js?v=workspace-results-v4"></script>
 <script src="/static/workspace.charts.js"></script>
 <script src="/static/workspace.results.js"></script>
-<script src="/static/workspace.chat.js?v=chat-layout-20261220"></script>
-<script src="/static/workspace.lab.js"></script>
+<script src="/static/workspace.chat.js?v=action-first-v2"></script>
+<script src="/static/workspace.lab.js?v=workspace-results-v3"></script>
 <script src="/static/workspace.drawer.js"></script>
-<script src="/static/workspace.report.js?v=agent-chat-20261218"></script>
+<script src="/static/workspace.report.js?v=workspace-results-v3"></script>
 </body>
 </html>

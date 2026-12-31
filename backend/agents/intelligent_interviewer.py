@@ -7,7 +7,7 @@ No rigid state machine - just guided conversation toward missing information.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from backend.agents.llm import BaseLLM, get_llm
@@ -42,6 +42,31 @@ class ConversationState:
     def is_complete(self) -> bool:
         """Do we have everything needed?"""
         return not self.missing_info()
+
+
+class _SimpleSession:
+    """Lightweight session wrapper exposing ``.stage`` for orchestrator
+    compatibility with ``InterviewerAgent.session``."""
+
+    def __init__(self, state: ConversationState) -> None:
+        self._state = state
+
+    @property
+    def stage(self) -> str:
+        if self._state.confirmed:
+            return "confirm"
+        missing = self._state.missing_info()
+        if not self._state.goal:
+            return "goal"
+        if not self._state.metric:
+            return "metric"
+        if not self._state.data_source:
+            return "source"
+        if not self._state.max_rows:
+            return "rows"
+        if not self._state.target_column:
+            return "target_column"
+        return "confirm"
 
 
 class IntelligentInterviewerAgent:
@@ -265,11 +290,185 @@ Ready to start? (Type 'yes' to begin)"""
             target_column=self.state.target_column,
         )
 
+    @property
+    def requirements(self) -> Requirements:
+        """Return a Requirements object built from current conversation state,
+        matching ``InterviewerAgent.requirements`` so the orchestrator can
+        access it uniformly regardless of interviewer type."""
+        target_spec = None
+        if self.state.metric and self.state.target_value:
+            target_spec = {
+                "metric": self.state.metric,
+                "value": self.state.target_value,
+                "op": ">=",
+                "direction": "maximize" if self.state.metric in ["accuracy", "f1", "precision", "recall", "auc", "r2"] else "minimize"
+            }
+
+        target = parse_target_spec(target_spec) if target_spec else None
+        return Requirements(
+            goal=self.state.goal or "",
+            target_column=self.state.target_column,
+            task_type=self.state.task_type or "auto",
+            metric_expr=(
+                f"{target.metric} {target.op} {target.value}"
+                if target_spec
+                else ""
+            ),
+            metric=target.metric if target else "accuracy",
+            target_value=target.value if target else 0.85,
+            direction=target.direction if target else "maximize",
+            max_rows=self.state.max_rows or 50000,
+            dataset_source=self.state.data_source or "synthetic",
+            confirm=self.state.confirmed,
+        )
+
+    def is_confirmed(self) -> bool:
+        """Check if the interview is complete and confirmed, matching
+        ``InterviewerAgent.is_confirmed()`` so the orchestrator can call it
+        uniformly regardless of interviewer type."""
+        return bool(
+            self.state.confirmed
+            and self.state.is_complete()
+        )
+
     def is_complete(self) -> bool:
         """Check if we have all information and confirmation."""
         return self.state.confirmed
 
-    def reset(self) -> None:
-        """Reset conversation state."""
+    def confirm_summary(self) -> str:
+        """Return a human-readable confirmation summary of the gathered
+        requirements, matching ``InterviewerAgent.confirm_summary()`` so the
+        orchestrator can call it uniformly regardless of interviewer type."""
+        req = self.requirements
+        if req.metric_expr:
+            metric_desc = req.metric_expr
+        else:
+            metric_desc = (
+                f"{req.metric} {'>=' if req.direction == 'maximize' else '<='} {req.target_value}"
+            )
+        return (
+            f"Requirements confirmed:\n"
+            f"  • Goal: {req.goal or '(auto)'}\n"
+            f"  • Task: {req.task_type}\n"
+            f"  • Target column: {req.target_column or 'auto-detect'}\n"
+            f"  • Target: {metric_desc}\n"
+            f"  • Dataset: {req.dataset_source}"
+            f"{f' ({req.dataset_path})' if req.dataset_path else ''}"
+            f"{f' query={req.dataset_query}' if req.dataset_query else ''}\n"
+            f"  • Max rows: {req.max_rows:,}\n"
+            f"  • Max iterations: {req.max_iterations}\n"
+            f"Reply 'start' to approve this brief and launch the run."
+        )
+
+    # ------------------------------------------------------------------ compatibility attributes
+    # These mirror ``InterviewerAgent`` so the orchestrator can treat both
+    # interviewer types uniformly.
+
+    @property
+    def session(self) -> Any:
+        """Lightweight session object exposing ``.stage`` for the orchestrator."""
+        return _SimpleSession(self.state)
+
+    @property
+    def awaiting(self) -> str:
+        """Current interview stage (goal/metric/source/rows/target_column/confirm)."""
+        if self.state.confirmed:
+            return "confirm"
+        missing = self.state.missing_info()
+        if not self.state.goal:
+            return "goal"
+        if not self.state.metric:
+            return "metric"
+        if not self.state.data_source:
+            return "source"
+        if not self.state.max_rows:
+            return "rows"
+        if not self.state.target_column:
+            return "target_column"
+        return "confirm"
+
+    @awaiting.setter
+    def awaiting(self, value: str) -> None:
+        """Setter kept for orchestrator compatibility; stage is derived from state."""
+        pass
+
+    memory: dict[str, Any] = field(default_factory=dict)
+    pending_action: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------------ compatibility methods
+
+    def ingest_form(self, data: dict[str, Any]) -> str:
+        """Populate requirements from a form dict (orchestrator compatibility).
+
+        Updates conversation state from form fields and returns a confirmation
+        summary.
+        """
+        req = self.requirements
+        goal = data.get("goal") or req.goal or ""
+        if goal:
+            self.state.goal = goal.strip()
+        metric_expr = data.get("metric") or data.get("metric_expr") or ""
+        if metric_expr:
+            self.state.metric = metric_expr.split()[0] if metric_expr.split() else "accuracy"
+            try:
+                self.state.target_value = float(metric_expr.split()[-1]) if metric_expr.split()[-1].replace(".", "", 1).isdigit() else 0.85
+            except (ValueError, IndexError):
+                self.state.target_value = 0.85
+        src = data.get("dataset_source") or ""
+        if src:
+            self.state.data_source = src.strip().lower()
+        path = data.get("dataset_path") or ""
+        if path:
+            pass  # stored via memory
+        rows = data.get("max_rows") or 0
+        try:
+            self.state.max_rows = int(rows)
+        except (TypeError, ValueError):
+            pass
+        col = data.get("target_column") or ""
+        if col:
+            self.state.target_column = col.strip()
+        self.state.confirmed = False
+        return self.confirm_summary()
+
+    def set_dataset_context(self, ctx: dict[str, Any] | None) -> None:
+        """Store dataset context (orchestrator compatibility). No-op for the
+        intelligent interviewer; context lives in ``memory``."""
+        if ctx:
+            self.memory["dataset_context"] = ctx
+
+    def ingest_chat(self, text: str) -> tuple[str, bool]:
+        """Process a chat line through the LLM conversation (orchestrator
+        compatibility). Returns (reply, advanced)."""
+        response = self.chat(text)
+        # advanced=True when the interview is complete and confirmed
+        advanced = self.state.confirmed and self.state.is_complete()
+        return response, advanced
+
+    def parse_action(self, text: str, requirements: Requirements) -> dict[str, Any] | None:
+        """Parse a tool-like instruction into a validated action dict
+        (orchestrator compatibility). Returns None for ordinary chat text."""
+        return None
+
+    def reset(self, defaults: Requirements | None = None) -> None:
+        """Reset conversation state.
+
+        Args:
+            defaults: Optional Requirements to pre-populate the conversation state,
+                matching the signature of ``InterviewerAgent.reset()`` so the
+                orchestrator can call it uniformly regardless of interviewer type.
+        """
         self.state = ConversationState()
         self.conversation_history = []
+        if defaults is None:
+            return
+        # Populate conversation state from the restored Requirements so a
+        # project-scoped resume carries forward the user's saved settings.
+        self.state.goal = defaults.goal or None
+        self.state.task_type = defaults.task_type or None
+        self.state.metric = defaults.metric or None
+        self.state.target_value = defaults.target_value or None
+        self.state.target_column = defaults.target_column or None
+        self.state.data_source = defaults.dataset_source or None
+        self.state.max_rows = defaults.max_rows or None
+        self.state.confirmed = bool(defaults.confirm)

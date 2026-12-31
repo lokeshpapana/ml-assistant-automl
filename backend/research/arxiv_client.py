@@ -9,13 +9,14 @@ so the research agent is always able to produce citation-backed suggestions.
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import httpx
 
 from backend.config import settings
 
-ARXIV_API = "http://export.arxiv.org/api/query"
+ARXIV_API = "https://export.arxiv.org/api/query"
 SEMANTIC_SCHOLAR_API = "https://api.semanticscholar.org/graph/v1/paper/search"
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
@@ -46,14 +47,12 @@ def _parse_arxiv_feed(xml_text: str) -> list[dict[str, Any]]:
     return papers
 
 
-def search_papers(query: str, domain: str = "", max_results: int = 5) -> list[dict[str, Any]]:
-    """MCP tool equivalent: search arXiv & Semantic Scholar for papers."""
+def _search_arxiv(query: str, max_results: int) -> list[dict[str, Any]]:
     papers: list[dict[str, Any]] = []
     try:
-        q = f"{query} {domain}".strip()
         resp = httpx.get(
             ARXIV_API,
-            params={"search_query": f"all:{q}", "max_results": max_results, "sortBy": "relevance"},
+            params={"search_query": f"all:{query}", "max_results": max_results, "sortBy": "relevance"},
             timeout=settings.research_request_timeout,
             follow_redirects=True,
         )
@@ -61,14 +60,37 @@ def search_papers(query: str, domain: str = "", max_results: int = 5) -> list[di
             papers.extend(_parse_arxiv_feed(resp.text))
     except Exception:
         pass
+    return papers
+
+
+def search_crossref(query: str, limit: int = 5) -> list[dict[str, Any]]:
+    """Search public Crossref metadata without credentials."""
     try:
-        s2 = search_semantic_scholar(
-            query, api_key=settings.semantic_scholar_api_key, limit=max_results
-        )
-        if s2:
-            papers.extend(s2)
-    except Exception:
-        pass
+        resp = httpx.get("https://api.crossref.org/works",
+                         params={"query.bibliographic": query, "rows": limit},
+                         timeout=settings.research_request_timeout, follow_redirects=True)
+        resp.raise_for_status()
+        out = []
+        for item in resp.json().get("message", {}).get("items", []):
+            title = (item.get("title") or [""])[0]
+            doi = item.get("DOI")
+            if title and doi:
+                out.append({"paper_id": doi, "title": title, "abstract": "",
+                            "source": "crossref", "url": item.get("URL") or f"https://doi.org/{doi}"})
+        return out
+    except (httpx.HTTPError, ValueError, TypeError):
+        return []
+
+
+def search_papers(query: str, domain: str = "", max_results: int = 5) -> list[dict[str, Any]]:
+    """Search public sources concurrently and use Crossref when the others are empty."""
+    query = f"{query} {domain}".strip()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        arxiv = pool.submit(_search_arxiv, query, max_results)
+        scholar = pool.submit(search_semantic_scholar, query, settings.semantic_scholar_api_key, max_results)
+        papers = arxiv.result() + scholar.result()
+    if not papers:
+        papers = search_crossref(query, max_results)
     # De-duplicate by paper_id preserving order.
     seen: set[str] = set()
     unique: list[dict[str, Any]] = []
@@ -108,6 +130,8 @@ def search_semantic_scholar(query: str, api_key: str = "", limit: int = 5) -> li
                     "abstract": item.get("abstract") or "",
                     "authors": [a.get("name", "") for a in item.get("authors", [])],
                     "source": "semantic_scholar",
+                    "doi": (item.get("externalIds") or {}).get("DOI"),
+                    "arxiv_id": (item.get("externalIds") or {}).get("ArXiv"),
                     "url": item.get("url"),
                 }
             )

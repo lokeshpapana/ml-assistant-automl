@@ -14,9 +14,53 @@ import re
 from typing import Any
 from urllib.parse import quote
 
-from backend.agents.llm import BaseLLM, _extract_inline_tool_calls, get_llm
+from backend.agents.llm import BaseLLM, LLMProviderError, _extract_inline_tool_calls, get_llm
 
 _TOOL_NAME = "call_website_api"
+_WORKFLOW_TOOL = "manage_ml_workflow"
+
+
+def _workflow_tool() -> dict[str, Any]:
+    return {"type": "function", "function": {
+        "name": _WORKFLOW_TOOL,
+        "description": "Research public datasets and plan, run and review a supervised ML experiment. "
+                       "Use for requests to find data and build or evaluate a model autonomously. "
+                       "Status reports the saved workflow. Explicit requests to train execute the workflow.",
+        "parameters": {"type": "object", "properties": {
+            "action": {"type": "string", "enum": ["plan", "status"]},
+            "objective": {"type": "string", "description": "Complete user goal and constraints for a plan"}},
+            "required": ["action"], "additionalProperties": False}}}
+
+
+def _advice_only(text: str) -> bool:
+    return bool(re.search(
+        r"\b(?:don['’]t|do not|not yet|without|before (?:i|we) (?:confirm|start)|advice only|"
+        r"hypothetical|just explain|plan only|only (?:plan|research)|no (?:training|experiments?))\b", text, re.I)
+        or re.match(r"^(?:please )?(?:how|why|what|which|should|explain|describe|compare)\b", text.strip(), re.I))
+
+
+def _requests_ml_workflow(message: str) -> bool:
+    """Recognize explicit execution requests when providers answer without calling tools."""
+    text = " ".join(message.lower().split())
+    if _advice_only(text):
+        return False
+    if re.search(r"\b(?:research and train|run (?:the )?experiments? (?:for|on|to))\b", text):
+        return True
+    if re.search(r"\b(?:my goal is to|i (?:want|need) to|my project (?:is to|should)) "
+                 r"(?:classify|predict|forecast|detect)\b", text):
+        return True
+    if re.match(r"^(?:please\s+)?(?:classify|predict|forecast)\s+\S+", text) and not re.search(
+        r"\b(?:saved|trained|this sentence|this text)\b|[\"“]", text
+    ):
+        return True
+    data_search = re.search(r"\b(find|search|research|fetch|acquire|download|select|source)\b", text)
+    execution = re.search(r"\b(train(?:ed|ing)?|build(?:ing)?|develop(?:ing)?|evaluate|experiment|experiments|classify|predict)\b", text)
+    ml_subject = re.search(r"\b(data|dataset|datasets|model|classifier|classification|regression|automl)\b", text)
+    explicit_training = re.search(r"\b(train|build|develop)\b.{0,45}\b(model|classifier)\b|"
+                                  r"\bmake\s+(?:a|an|the|my)\b.{0,70}\b(model|classifier)\b", text)
+    if explicit_training and re.search(r"\b(research|find|search|train(?:ed|ing)?)\b", text):
+        return bool(ml_subject)
+    return bool(ml_subject and (execution or explicit_training) and (data_search or explicit_training))
 _MAX_TOOL_TURNS = 6
 _MAX_HISTORY = 10
 _MAX_HISTORY_CHARS = 750
@@ -144,6 +188,12 @@ class WebsiteAgent:
             except Exception:
                 return
 
+        from backend.research.receipts import research_command
+
+        receipt = await research_command(message, project_id, session_id, self.llm, notify_progress)
+        if receipt is not None:
+            return receipt
+
         pending = self._pending.get(key)
         if pending:
             decision = _confirmation(message)
@@ -179,12 +229,64 @@ class WebsiteAgent:
                 return f"Cancelled. I did not {action}."
             self._pending.pop(key, None)
 
+        if project_id and session_id and re.fullmatch(
+            r"\s*(confirm|yes|approve|go ahead|cancel|no)[.!\s]*", message, re.IGNORECASE
+        ):
+            from backend.agents.ml_workflow import MLWorkflow
+
+            response = await MLWorkflow(self.llm).decide(message, project_id, session_id, notify_progress)
+            if response is not None:
+                return response
+
+        if project_id and session_id:
+            from backend.agents.action_first import execute_local_action
+
+            action = await execute_local_action(message, project_id, session_id, notify_progress)
+            if action is not None:
+                return action
+
+        if project_id:
+            from backend.api.models import predict_project_text
+
+            prediction = await predict_project_text(project_id, message, session_id)
+            if prediction is not None:
+                return prediction
+            if session_id:
+                from backend.agents.workspace_facts import answer_followup
+
+                answer = await answer_followup(message, project_id, session_id)
+                if answer is not None:
+                    return answer
+
+        if project_id and session_id and _requests_ml_workflow(message):
+            from backend.agents.ml_workflow import MLWorkflow, _emotion_goal
+
+            if re.fullmatch(r"(?:please )?(?:research and train|run (?:the )?experiments?) "
+                            r"(?:for|on) (?:this|my|the) project[.! ]*", message.strip(), re.I):
+                from uuid import UUID
+                from backend.database import async_session_maker
+                from backend.database.models import Project
+
+                async with async_session_maker() as db:
+                    project = await db.get(Project, UUID(str(project_id)))
+                    goal = (project.description or "").strip() if project else ""
+                if not goal:
+                    return "What should the model predict? I can find public data and evaluate models from that goal."
+                if _advice_only(goal):
+                    return "The project description limits automatic training. Send an updated goal to start a run."
+                message = goal
+            if getattr(self.llm, "name", "") == "local" and not _emotion_goal(message):
+                return "An active LLM provider is needed to plan this goal. No training was started."
+
+            try:
+                return await MLWorkflow(self.llm).execute_goal(message, project_id, session_id, notify_progress)
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, (ValueError, LLMProviderError)) else type(exc).__name__
+                return f"I could not prepare the experiment proposal ({detail[:160]}). No training was started."
+
         if getattr(self.llm, "name", "") == "local":
-            return (
-                "The workspace is set to the offline placeholder provider, which cannot reason or call site actions. "
-                "Configure free Cloudflare Workers AI or Groq, or start local Ollama in `backend/.env`, "
-                "then restart the server. I can use the full workspace API once an LLM provider is active."
-            )
+            return ("The offline placeholder cannot answer general chat. Configure a provider or start Ollama "
+                    "to use general workspace chat.")
 
         from backend import runlog
 
@@ -199,6 +301,16 @@ class WebsiteAgent:
             context = self._context(project_id, session_id)
         except Exception:  # a missing workspace snapshot should not block chat
             context = {"project_id": project_id, "session_id": session_id}
+        if project_id and session_id:
+            try:
+                from backend.agents.ml_workflow import _state
+
+                workflow_state = await _state(project_id, session_id)
+                if workflow_state:
+                    context["ml_workflow"] = {k: workflow_state.get(k) for k in
+                                              ("status", "plan", "dataset", "experiment", "trials", "final")}
+            except Exception:  # A missing workflow must not block ordinary chat.
+                pass
         if operations and re.search(r"\b(upload(?:ed|ing)?|attach(?:ed)?|file|csv)\b", message, re.IGNORECASE):
             from backend.orchestrator import get_orchestrator
 
@@ -214,6 +326,13 @@ class WebsiteAgent:
             context=json.dumps(context, ensure_ascii=False, default=str),
             catalog=catalog,
         )
+        if project_id and session_id:
+            prompt += ("\nFor requests to research data and build or evaluate a model, use manage_ml_workflow "
+                       "with action plan only for explicit execution requests. It starts training automatically. "
+                       "Use status for its progress. Do not ask for a dataset when the user "
+                       "has asked you to find one. If the user changes a proposed goal, metric or data constraint, "
+                       "plan again with the updated requirements before requesting approval. "
+                       "Answer advice-only questions without starting a workflow.")
         messages: list[dict[str, Any]] = [{"role": "system", "content": prompt}]
         for item in prior_history:
             role = "assistant" if item.get("role") == "agent" else item.get("role")
@@ -234,6 +353,9 @@ class WebsiteAgent:
         messages.append({"role": "user", "content": message})
 
         tools, tool_names = self._tool_schemas(operations)
+        if project_id and session_id:
+            tools.append(_workflow_tool())
+            tool_names[_WORKFLOW_TOOL] = _WORKFLOW_TOOL
         actions: list[dict[str, Any]] = []
         expanded_answer = bool(
             re.search(
@@ -251,6 +373,10 @@ class WebsiteAgent:
                 project_id,
                 session_id,
             )
+            if project_id and session_id and re.search(
+                r"\b(research|find|search|build|train|experiment)\b", message, re.IGNORECASE
+            ) and re.search(r"\b(dataset|data|model|classifier|experiment)\b", message, re.IGNORECASE):
+                direct_operation_id = None
             if direct_operation_id:
                 operation = all_operations[direct_operation_id]
                 summary = operation.get("summary") or direct_operation_id
@@ -272,7 +398,7 @@ class WebsiteAgent:
                         messages,
                         tools=tools,
                         temperature=0.2,
-                        max_tokens=320,
+                        max_tokens=512,
                         timeout=30,
                         num_ctx=4096,
                         keep_alive="30m",
@@ -325,6 +451,19 @@ class WebsiteAgent:
                     name = str(call.get("name") or "")
                     args = self._coerce_object(call.get("arguments"))
                     call_id = str(call.get("id") or "call")
+                    if name == _WORKFLOW_TOOL and project_id and session_id:
+                        from backend.agents.ml_workflow import MLWorkflow
+
+                        workflow = MLWorkflow(self.llm)
+                        if args.get("action") == "status":
+                            return await workflow.status(project_id, session_id)
+                        if args.get("action") == "plan":
+                            goal = str(args.get("objective") or message)
+                            if _advice_only(message):
+                                return "No experiment was started. " + await workflow.status(project_id, session_id)
+                            return await workflow.execute_goal(goal + "\nLatest user request: " + message,
+                                                               project_id, session_id, notify_progress)
+                        return "Please specify whether you want to plan an experiment or check its status."
                     if name == _TOOL_NAME:
                         op_id = str(args.get("operation_id") or "")
                         path_params = self._coerce_object(args.get("path_params"))
@@ -477,11 +616,20 @@ class WebsiteAgent:
                     return self._fallback_action_summary(actions)
                 if self._contradicts_action_result(final, actions):
                     final = self._fallback_action_summary(actions)
-                return self._limit_words(final, 72)
+                return final
             if actions:
                 return self._fallback_action_summary(actions)
             return "I need one more detail before I can continue. What outcome are you looking for?"
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, LLMProviderError) and "output limit" in exc.reason:
+                if actions:
+                    return self._fallback_action_summary(actions)
+                return (f"{exc.provider} reached its response limit before finishing. "
+                        "No action was completed. Try a shorter question or choose a different model.")
+            if exc.__class__.__name__ == "LLMProviderError" and "Timeout" in str(exc):
+                if actions:
+                    return self._fallback_action_summary(actions) + f" Response summary timed out ({exc})."
+                return f"The model timed out ({exc}). No workspace action was completed on this turn."
             detail = str(exc) if exc.__class__.__name__ == "LLMProviderError" else type(exc).__name__
             return (
                 "I could not complete that turn because the configured LLM or a website operation failed. "
@@ -529,7 +677,7 @@ class WebsiteAgent:
             if answer and answer.strip():
                 answer = self._clean_answer(answer)
                 if not _looks_like_tool_call(answer):
-                    return self._limit_words(answer, 72)
+                    return answer
         except Exception:  # noqa: BLE001
             pass
         return self._fallback_action_summary([{**action, "result": result}])
@@ -552,7 +700,8 @@ class WebsiteAgent:
                 if "multipart/form-data" in (request_body.get("content") or {}):
                     # Uploads require the website's file picker, not model-generated payloads.
                     continue
-                if path == "/api/chat":
+                if path in {"/api/chat", "/llm/select"}:
+                    # Only the owner-facing provider controls can grant cloud consent.
                     continue
                 params = []
                 for param in item.get("parameters") or []:
@@ -1352,9 +1501,9 @@ class WebsiteAgent:
                     body.setdefault("session_id", session_id)
 
         import httpx
-        from backend.main import app
+        from backend.auth import internal_owner_app
 
-        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        transport = httpx.ASGITransport(app=internal_owner_app, raise_app_exceptions=False)
         try:
             async with httpx.AsyncClient(transport=transport, base_url="http://workspace.internal") as client:
                 response = await client.request(

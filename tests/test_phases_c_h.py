@@ -19,8 +19,8 @@ os_env = None
 
 @pytest_asyncio.fixture
 async def client():
-    transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    from conftest import authenticated_async_client
+    async with authenticated_async_client(app) as ac:
         yield ac
 
 
@@ -274,6 +274,44 @@ def test_candidate_ladder_params_match_estimators():
             assert model is not None, rung
 
 
+def test_logistic_regularization_grid_fits_current_estimator():
+    """Every advertised L2 candidate retains the previous C values' strengths."""
+    from sklearn.model_selection import ParameterGrid
+    from ml.models.registry import get_model_config, instantiate_model
+
+    config = get_model_config("classification", "logistic_regression")
+    candidates = list(ParameterGrid(config["param_grid"]))
+    assert len(candidates) == 4
+    strengths = []
+    X = [[-3, 1], [-2, 0], [-1, 1], [0, 0], [1, 1], [2, 0], [3, 1], [4, 0]]
+    y = [0, 0, 0, 1, 0, 1, 1, 1]
+    for params in candidates:
+        model = instantiate_model("classification", "logistic_regression", params)
+        model.fit(X, y)
+        assert len(model.predict(X)) == len(y)
+        strengths.append(params["alpha"] if "alpha" in params else 1.0 / params["C"])
+    assert sorted(strengths) == [0.1, 1.0, 10.0, 100.0]
+
+
+def test_starting_is_busy_and_stop_sets_actual_pause_signal(monkeypatch):
+    import threading
+
+    orch = get_orchestrator()
+    sent = []
+    monkeypatch.setattr(orch, "state", "STARTING")
+    monkeypatch.setattr(orch, "stop_event", threading.Event())
+    monkeypatch.setattr(orch, "_emit", sent.append)
+    assert orch.start({})["status"] == "busy"
+    assert orch.resume_from()["status"] == "busy"
+    orch.request_stop()
+    assert orch.stop_event.is_set()
+    assert any(e.get("state") == "STOP_SIGNAL" for e in sent)
+    monkeypatch.setattr(orch, "state", "DONE")
+    orch.stop_event.clear()
+    orch.request_stop()
+    assert not orch.stop_event.is_set()
+
+
 @pytest.mark.asyncio
 async def test_resume_continues_from_checkpoint(client):
     """Resume must continue the model ladder from the persisted checkpoint,
@@ -327,12 +365,22 @@ async def test_resume_continues_from_checkpoint(client):
     rec = (await client.get(f"/runs/{new_run}")).json()
     assert rec["run"]["config"]["resumes_run_id"] == run_id
     assert rec["run"]["config"]["resume_index"] == len(first_models)
-    # The resumed campaign must not repeat the models the source already trained.
+    # Wait for a real completed resumed training iteration, not just a new run ID.
+    # Previously this conditional could succeed even if no resumed model ever trained.
+    resumed_iterations = []
+    for _ in range(900):
+        state = (await client.get("/automl/state")).json()
+        resumed_iterations = state.get("iterations") or []
+        if resumed_iterations or state["state"] in ("DONE", "PAUSED", "FAILED"):
+            break
+        await asyncio_sleep()
+    assert resumed_iterations, state
+    rec = (await client.get(f"/runs/{new_run}")).json()
     resumed_models = [e["metadata"]["model"] for e in rec["events"] if e["event_type"] == "model_training"]
-    if resumed_models:
-        assert resumed_models[0] not in first_models, (first_models, resumed_models)
+    assert resumed_models and resumed_models[0] == resumed_iterations[0]["model"]
+    assert resumed_models[0] not in first_models, (first_models, resumed_models)
     orch = get_orchestrator()
-    if orch.state in ("TRAINING", "RESEARCH", "DATA_FETCH"):
+    if orch.state in ("STARTING", "TRAINING", "RESEARCH", "DATA_FETCH"):
         orch.request_stop()
 
 

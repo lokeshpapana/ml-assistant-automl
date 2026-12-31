@@ -27,7 +27,18 @@ async def create_session(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    session = Session(project_id=project_id, **session_in.model_dump())
+    session_data = session_in.model_dump()
+    if not session_data.get("name"):
+        from backend import runlog
+
+        mem = runlog.get_memory(str(project_id)) or {}
+        goal = (mem.get("goal") or "").strip()
+        goal_words = goal.split()
+        if goal_words:
+            session_data["name"] = goal_words[0].capitalize()
+        else:
+            session_data["name"] = "Untitled session"
+    session = Session(project_id=project_id, **session_data)
     db.add(session)
     await db.commit()
     await db.refresh(session)
@@ -101,6 +112,20 @@ async def delete_session(
         raise HTTPException(status_code=404, detail="Session not found")
     await db.delete(session)
     await db.commit()
+
+
+@router.get("/{session_id}/research-evidence/{report_id}")
+async def read_research_evidence(session_id: UUID, report_id: UUID, project_id: UUID) -> dict:
+    """Return an exact saved research receipt scoped to its project/session."""
+    from backend.research.receipts import get_receipt
+
+    try:
+        receipt = await get_receipt(str(project_id), str(session_id), str(report_id))
+    except ValueError:
+        receipt = None
+    if not receipt:
+        raise HTTPException(status_code=404, detail="Research receipt not found in this project/session.")
+    return receipt
 
 
 @router.get("/{session_id}/messages")

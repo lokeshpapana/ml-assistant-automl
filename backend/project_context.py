@@ -29,6 +29,8 @@ def extract_run_context(message: dict[str, Any] | None) -> dict[str, Any]:
     """
     body = message or {}
     config = body.get("config")
+    if not isinstance(config, dict) and (body.get("event") or body.get("type")) == "start":
+        config = body.get("data")  # legacy WebSocket start shape
     if not isinstance(config, dict):
         config = {k: v for k, v in body.items() if k not in ("project_id", "session_id")}
     project_id = body.get("project_id", config.get("project_id"))
@@ -68,6 +70,8 @@ async def validate_run_context(
                 status_code=400,
                 detail="Session does not belong to the given project",
             )
+        if pid is None:
+            pid = session.project_id
     return {
         "project_id": str(pid) if pid is not None else None,
         "session_id": str(sid) if sid is not None else None,

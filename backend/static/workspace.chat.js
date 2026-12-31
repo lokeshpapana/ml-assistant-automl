@@ -16,7 +16,10 @@ function scrollChat() {
 }
 
 function setAgentThinking(active, label) {
-  const fallback = "workspace agent working…";
+  const fallback = "Reviewing your request…";
+  $("sendBtn").disabled = !!active;
+  if (!active) window.chatViaSocket = false;
+  $("chatInput").setAttribute("aria-busy", String(!!active));
   ["chatTyping", "drawerChatTyping"].forEach((id) => {
     const node = $(id);
     if (!node) return;
@@ -29,22 +32,51 @@ function setAgentThinking(active, label) {
 
 /** Light, safe formatting for agent prose. Never renders raw JSON. */
 function richText(text) {
-  const inline = (s) => esc(s)
-    .replace(/\[([^\]]+)\]\((#[/]projects\/[^)\s]+|\/(?:projects|automl)\/[^)\s]+)\)/g, '<a href="$2">$1</a>')
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/`([^`]+)`/g, "<code>$1</code>");
-  let out = "", list = false;
-  String(text || "").split("\n").forEach((raw) => {
-    const m = raw.match(/^\s*[-*•]\s+(.*)$/);
-    if (m) {
-      if (!list) { out += "<ul>"; list = true; }
-      out += "<li>" + inline(m[1]) + "</li>";
+  // Escape all text first. Only the explicit Markdown forms below become HTML.
+  const inline = (s) => {
+    const pattern = /(\x60[^\x60\n]+\x60|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^\s)]+\))/g;
+    let out = "", end = 0, m;
+    while ((m = pattern.exec(s))) {
+      out += esc(s.slice(end, m.index));
+      const token = m[0];
+      if (token[0] === "\x60") out += "<code>" + esc(token.slice(1, -1)) + "</code>";
+      else if (token.startsWith("**")) out += "<strong>" + esc(token.slice(2, -2)) + "</strong>";
+      else if (token[0] === "*") out += "<em>" + esc(token.slice(1, -1)) + "</em>";
+      else {
+        const link = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+        const url = link && link[2];
+        if (url && /^(https?:\/\/|#\/projects\/|\/(?:projects|automl)\/)/i.test(url))
+          out += '<a href="' + esc(url) + '"' + (url.startsWith("#/") ? "" : ' target="_blank" rel="noopener noreferrer"') + '>' + esc(link[1]) + "</a>";
+        else out += esc(token);
+      }
+      end = pattern.lastIndex;
+    }
+    return out + esc(s.slice(end));
+  };
+  let out = "", list = "", code = false, codeLines = [];
+  const closeList = () => { if (list) { out += "</" + list + ">"; list = ""; } };
+  String(text || "").replace(/\r\n/g, "\n").split("\n").forEach((raw) => {
+    if (/^\s*\x60\x60\x60/.test(raw)) {
+      closeList();
+      if (code) { out += "<pre><code>" + esc(codeLines.join("\n")) + "</code></pre>"; codeLines = []; }
+      code = !code;
       return;
     }
-    if (list) { out += "</ul>"; list = false; }
-    if (raw.trim()) out += "<p>" + inline(raw) + "</p>";
+    if (code) { codeLines.push(raw); return; }
+    const item = raw.match(/^\s*(?:([-*•])|(\d+)\.)\s+(.*)$/);
+    if (item) {
+      const kind = item[2] ? "ol" : "ul";
+      if (list !== kind) { closeList(); out += "<" + kind + ">"; list = kind; }
+      out += "<li>" + inline(item[3]) + "</li>";
+      return;
+    }
+    closeList();
+    const heading = raw.match(/^\s*#{1,6}\s+(.+)$/);
+    if (heading) out += "<p><strong>" + inline(heading[1]) + "</strong></p>";
+    else if (raw.trim()) out += "<p>" + inline(raw) + "</p>";
   });
-  if (list) out += "</ul>";
+  closeList();
+  if (codeLines.length) out += "<pre><code>" + esc(codeLines.join("\n")) + "</code></pre>";
   return out || "<p></p>";
 }
 
@@ -70,9 +102,8 @@ function legacyAgentText(text) {
     }
     return "An earlier reply contained an unreadable workspace action, so it was not applied. That raw request is hidden here.";
   }
-  if (original.trim().length >= 40 &&
-      (/\.{3}\s*$/.test(original.trim()) || !/[.!?…`:]\s*$/.test(original.trim()))) {
-    return original + "\n\n(That older reply was cut off by the previous response limit.)";
+  if (original.trim().length >= 40 && /\.{3}\s*$/.test(original.trim())) {
+    return original + "\n\n(This older reply may be incomplete.)";
   }
   return original;
 }
@@ -226,10 +257,16 @@ function renderSugs(list) {
     box.innerHTML = "";
     (list || []).forEach((s) => {
       const b = document.createElement("button");
-      b.className = "sug" + (s[2] ? " go" : "");
+      b.className = "sug" + (s[2] === 1 ? " go" : "");
       b.type = "button";
       b.textContent = s[0];
-      b.onclick = () => chatSend(s[1]);
+      b.onclick = () => {
+        if (s[2] === "draft") {
+          $("chatInput").value = s[1];
+          autoGrow();
+          $("chatInput").focus();
+        } else chatSend(s[1]);
+      };
       box.appendChild(b);
     });
   });
@@ -238,12 +275,25 @@ function renderSugs(list) {
 function suggestFor(agentText) {
   const t = String(agentText || "").toLowerCase();
   let out = [];
-  if (/shall i proceed|reply.*start|proceed|ready to start/.test(t)) out = [["Start the run", "yes", 1]];
+  if (t.includes("reply with a number or exact name. no training started.")) {
+    out = String(agentText || "").split(/\r?\n/).map(line => line.match(/^(\d+)\.\s+(.+)$/))
+      .filter(Boolean).slice(0, 20).map(match => [match[2], match[1], 1]);
+  }
+  else if (/experiment completed|held-out metrics|readtimeout|output limit/.test(t)) {
+    out = [["Project summary", "Explain this project"], ["Saved metrics", "Show saved run metrics"],
+           ["Workflow status", "Workflow status"], ["Dataset details", "What are the dataset labels, splits and license?"]];
+    const draft = String(agentText || "").match(/^Prediction draft: (Predict with run (run-[0-9a-f]{12}): \{.*\})$/m);
+    if (draft) out.unshift(["Draft prediction", draft[1], "draft"]);
+    if (/synthetic sample: temperature 26, load 0\.8\./.test(t)) out.unshift(
+      ["Predict demo sample", (draft ? "Predict with run " + draft[2] : "Predict with saved model")
+        + ': {"temperature": 26, "load": 0.8}', 1]);
+  }
+  else if (/shall i proceed|reply.*start|proceed|ready to start/.test(t)) out = [["Start the run", "yes", 1]];
   else if (/resum|paused|stopped/.test(t)) out = [["Resume the run", "resume the run"], ["Start over", "start over"]];
   else if (/metric|train towards/.test(t)) out = [["accuracy 0.90", "accuracy >= 0.90"], ["f1 0.85", "f1 >= 0.85"], ["RMSE 1.2", "rmse <= 1.2"], ["auto", "auto"]];
   else if (/how many rows|row cap|cap/.test(t)) out = [["5k rows", "5000 rows"], ["50k rows", "50000 rows"], ["auto", "auto"]];
   else if (/which column|predict\?|target column|detect/.test(t)) out = [["auto-detect", "auto"]];
-  else if (/data source|where.*data|dataset/.test(t)) out = [["Synthetic demo", "use the synthetic demo dataset"], ["I'll upload a file", "I will upload a file"], ["OpenML", "search openml"]];
+  else if (/data source|where.*data|dataset/.test(t)) out = [["Run local demo", "Run the synthetic classification demo", 1], ["I'll upload a file", "I will upload a file"], ["OpenML", "search openml"]];
   else if (/what.*(task|build|goal)|describe your/.test(t)) out = [
     ["Classify demo data", "Classify the demo synthetic dataset"],
     ["Predict house prices", "Predict house prices from property data"]];
@@ -251,17 +301,37 @@ function suggestFor(agentText) {
 }
 
 PAGES.chat = async function () {
-  renderSugs([
-    ["Classify the demo dataset", "Classify the demo synthetic dataset"],
-    ["Predict churn at 90% accuracy", "Predict churn at accuracy >= 0.90"],
+  if (window.chatSession !== sel.sessionId) {
+    setAgentThinking(false);
+    $("chatInput").value = "";
+    autoGrow();
+  }
+  window.chatSession = sel.sessionId;
+  const goal = (sel.project?.description || "").trim();
+  $("chatGoal").hidden = !goal;
+  $("chatGoal").textContent = goal;
+  renderSugs(goal ? [
+    ["Research and train", "Research and train for this project", 1],
+    ["Research evidence", "Research evidence: ", "draft"],
+    ["Run local demo", "Run the synthetic classification demo", 1],
+    ["Train attached data", "Train my uploaded dataset to predict ", "draft"],
+    ["Explain this project", "Explain this project"],
+  ] : [
+    ["Research evidence", "Research evidence: ", "draft"],
+    ["Run local demo", "Run the synthetic classification demo", 1],
+    ["Train attached data", "Train my uploaded dataset to predict ", "draft"],
+    ["Text classification example", "Build a model to classify emotions like anger or sadness in sentences for research. Optimize macro F1.", "draft"],
+    ["Regression example", "Find a public dataset and train a regression model to predict house prices. Minimize MAE.", "draft"],
   ]);
   await loadSessions();
   const thread = $("chatThread");
   thread.innerHTML = "";
   if (!sel.sessionId) await newSession();
   if (!sel.sessionId) { $("chatHero").style.display = ""; return; }
+  const session = sel.sessionId;
   try {
-    const msgs = (await api("/sessions/" + sel.sessionId + "/messages?limit=200")).messages || [];
+    const msgs = (await api("/sessions/" + session + "/messages?limit=200")).messages || [];
+    if (session !== sel.sessionId) return;
     if (!msgs.length) {
       /* fresh session: the centred hero IS the empty state — no bubble needed */
       $("chatHero").style.display = "";
@@ -272,6 +342,7 @@ PAGES.chat = async function () {
         else if (m.role === "agent") addMsg("agent", legacyAgentText(m.text), m.agent || "interviewer");
         else addMsg("sys", m.text);
       });
+      suggestFor(msgs.at(-1).role === "agent" ? msgs.at(-1).text : "");
     }
   } catch (e) {
     $("chatHero").style.display = "";
@@ -327,8 +398,9 @@ async function sendRESTChat(message, projectId, sessionId) {
       throw new Error(`HTTP ${response.status}: ${response.statusText}`);
     }
     const data = await response.json();
-    if (data.text) {
+    if (data.text && projectId === sel.projectId && sessionId === sel.sessionId) {
       addMsg("agent", data.text, data.agent || "interviewer");
+      suggestFor(data.text);
     }
     return true;
   } catch (e) {
@@ -336,7 +408,7 @@ async function sendRESTChat(message, projectId, sessionId) {
     addMsg("sys", "Failed to send message: " + e.message);
     return false;
   } finally {
-    setAgentThinking(false);
+    if (projectId === sel.projectId && sessionId === sel.sessionId) setAgentThinking(false);
   }
 }
 
@@ -344,12 +416,16 @@ function chatSend(text) {
   const t = String(text || "").trim();
   if (!t) return;
   if (!sel.projectId) { toast("Select a project first.", "err"); return; }
+  if (!sel.sessionId) { toast("Wait for the chat session to load.", "warn"); return; }
+  if ($("sendBtn").disabled) { toast("A request is still in progress.", "warn"); return; }
+  $("chatSugs2").replaceChildren();
   window.chatStreamNode = null;
   window.chatStreamText = "";
   addMsg("user", t);
   setAgentThinking(true);
   // Try WebSocket first, fall back to REST if unavailable
-  if (!sendWS({ event: "chat", message: t, project_id: sel.projectId, session_id: sel.sessionId })) {
+  window.chatViaSocket = sendWS({ event: "chat", message: t, project_id: sel.projectId, session_id: sel.sessionId });
+  if (!window.chatViaSocket) {
     addMsg("sys", "WebSocket unavailable — trying REST fallback…");
     sendRESTChat(t, sel.projectId, sel.sessionId);
   }

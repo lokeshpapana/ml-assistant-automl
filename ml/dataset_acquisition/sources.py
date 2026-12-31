@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 import warnings
@@ -45,6 +46,66 @@ class CandidateDataset:
             "format": self.format,
             "extra": self.extra,
         }
+
+
+def candidate_from_summary(summary: dict[str, Any]) -> CandidateDataset:
+    """Restore a public candidate returned by the research gateway."""
+    source = summary.get("source")
+    name = str(summary.get("name") or "")
+    url = str(summary.get("url") or "")
+    if source == "huggingface" and re.fullmatch(r"[\w.-]+(?:/[\w.-]+)?", name):
+        loader = lambda: _load_huggingface(name)
+    elif source == "openml" and re.fullmatch(r"https://www\.openml\.org/d/\d+", url):
+        loader = lambda: _load_openml(int(url.rsplit("/", 1)[-1]))
+    else:
+        raise ValueError("Unsupported public dataset reference.")
+    fields = {key: summary.get(key) for key in ("name", "source", "url", "author", "description", "n_rows",
+              "n_columns", "target_suggestion", "license", "format")}
+    return CandidateDataset(**fields, extra=summary.get("extra") or {}, loader=loader)
+
+
+def _load_openml(ds_id: int) -> tuple[pd.DataFrame, dict[str, Any]]:
+    import openml
+
+    dataset = openml.datasets.get_dataset(ds_id)
+    data, target, _, _ = dataset.get_data(target=None)
+    if target is not None:
+        data = data.copy()
+        data[target.name] = target.values
+    if len(data) > MAX_DOWNLOAD_ROWS:
+        data = data.sample(MAX_DOWNLOAD_ROWS, random_state=42)
+    return data, {"openml_id": ds_id, "format": "arff/csv", "n_rows_actual": len(data),
+                  "license": getattr(dataset, "licence", None),
+                  "target_suggestion": getattr(dataset, "default_target_attribute", None),
+                  "n_columns_actual": len(data.columns)}
+
+
+def _load_huggingface(ds_id: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    from datasets import get_dataset_config_names, load_dataset
+
+    config = None
+    try:
+        ds = load_dataset(ds_id, split=f"train[:{MAX_DOWNLOAD_ROWS}]", token=False)
+    except ValueError as exc:
+        if "Config name is missing" not in str(exc):
+            raise
+        configs = get_dataset_config_names(ds_id, token=False)
+        config = next((name for name in ("split", "default", "simplified", "en") if name in configs), None)
+        if config is None:
+            raise ValueError("This dataset requires an explicit configuration.") from exc
+        ds = load_dataset(ds_id, name=config, split=f"train[:{MAX_DOWNLOAD_ROWS}]", token=False)
+    df = ds.to_pandas()
+    for column, feature in ds.features.items():
+        names = getattr(feature, "names", None)
+        if names and column in df:
+            df[column] = df[column].map(lambda value: names[int(value)] if pd.notna(value) and int(value) >= 0 else None)
+        nested_names = getattr(getattr(feature, "feature", None), "names", None)
+        if nested_names and column in df:
+            df[column] = df[column].map(
+                lambda values: [nested_names[int(v)] for v in values if int(v) >= 0]
+                if isinstance(values, (list, tuple)) or hasattr(values, "tolist") else values)
+    return df, {"hf_id": ds_id, "config": config, "format": "hf_dataset", "n_rows_actual": len(df),
+                "n_columns_actual": len(df.columns)}
 
 
 def _read_any(path: Path, nrows: int | None = None) -> pd.DataFrame:
@@ -104,54 +165,38 @@ def search_openml(query: str, max_results: int = 10, task_hint: str | None = Non
         return []
 
     results: list[CandidateDataset] = []
-    try:
-        df_meta = openml.datasets.list_datasets(
-            limit=max(100, max_results * 10), output_format="dataframe"
-        )
-    except Exception as e:  # network / API issues
-        warnings.warn(f"OpenML search failed: {e}")
-        return results
-
-    if query:
-        q = query.lower()
-        sub = df_meta[df_meta["name"].str.lower().str.contains(q, na=False)]
-        if len(sub) == 0:
-            sub = df_meta
+    # OpenML's data_name filter is an exact lookup, and a miss can be a
+    # DataFrame with no columns. Try common catalog spellings of a phrase.
+    words = re.findall(r"[a-z0-9]+", query.lower())
+    variants = [query]
+    if len(words) > 1:
+        variants.extend(["_".join(words), "-".join(words)])
+    for name in dict.fromkeys(variants):
+        try:
+            sub = openml.datasets.list_datasets(
+                size=max(20, max_results * 3), status="active", output_format="dataframe",
+                **({"data_name": name} if name else {}),
+            )
+        except Exception:
+            continue
+        if not sub.empty and {"name", "did"}.issubset(sub.columns):
+            if name:
+                sub = sub[sub["name"].str.lower().str.contains(name.lower(), na=False, regex=False)]
+            if not sub.empty:
+                break
     else:
-        sub = df_meta
+        return []
 
     # Prefer datasets with a reasonable number of features/rows when columns exist
     if "NumberOfFeatures" in sub.columns and "NumberOfInstances" in sub.columns:
         sub = sub[
-            (sub["NumberOfFeatures"].between(5, 40))
-            & (sub["NumberOfInstances"].between(100, 3000))
+            (sub["NumberOfFeatures"].between(2, 1000))
+            & (sub["NumberOfInstances"].between(50, MAX_DOWNLOAD_ROWS))
         ]
     sub = sub.head(max_results * 3)
 
     for _, row in sub.iterrows():
         did = int(row["did"])
-
-        def make_loader(ds_id=did):
-            def _load() -> tuple[pd.DataFrame, dict[str, Any]]:
-                d = openml.datasets.get_dataset(ds_id)
-                data, target, _, _ = d.get_data(target=None)
-                if target is not None:
-                    # OpenML separates the default target; re-attach it so the
-                    # acquisition agent can evaluate any column as the target.
-                    data = data.copy()
-                    data[target.name] = target.values
-                df = data
-                if len(df) > MAX_DOWNLOAD_ROWS:
-                    df = df.sample(MAX_DOWNLOAD_ROWS, random_state=42)
-                meta = {
-                    "openml_id": ds_id,
-                    "format": "arff/csv",
-                    "n_rows_actual": int(df.shape[0]),
-                    "n_columns_actual": int(df.shape[1]),
-                }
-                return df, meta
-
-            return _load
 
         target = getattr(row, "default_target_attribute", None)
         results.append(
@@ -164,9 +209,9 @@ def search_openml(query: str, max_results: int = 10, task_hint: str | None = Non
                 n_rows=int(row["NumberOfInstances"]) if "NumberOfInstances" in row else None,
                 n_columns=int(row["NumberOfFeatures"]) if "NumberOfFeatures" in row else None,
                 target_suggestion=target,
-                license=str(row["License"]) if "License" in row else None,
+                license=str(row["License"]) if pd.notna(row.get("License")) else None,
                 format="arff",
-                loader=make_loader(),
+                loader=lambda ds_id=did: _load_openml(ds_id),
             )
         )
     return results[:max_results]
@@ -175,52 +220,79 @@ def search_openml(query: str, max_results: int = 10, task_hint: str | None = Non
 def search_huggingface(query: str, max_results: int = 10) -> list[CandidateDataset]:
     """Search HuggingFace datasets (tabular ones). Requires `datasets` lib."""
     try:
-        from datasets import load_dataset
+        from datasets import get_dataset_config_names, load_dataset
         from huggingface_hub import HfApi
     except ImportError:
         return []
 
-    try:
-        api = HfApi()
-        items = api.list_datasets(search=query, limit=max_results)
-    except Exception as e:
-        warnings.warn(f"HuggingFace search failed: {e}")
-        return []
+    # Hub search matches repository names, so descriptive phrases often return
+    # nothing. Retry with meaningful individual terms from the same query.
+    generic = {"a", "an", "the", "for", "and", "english", "public", "labeled", "labelled",
+               "text", "dataset", "datasets", "data", "classification", "regression", "prediction"}
+    terms = [w for w in re.findall(r"[a-zA-Z0-9_-]+", query.lower()) if w not in generic]
+    searches = list(dict.fromkeys([query, *terms[:3]]))
+    items = []
+    api = HfApi()
+    for term in searches:
+        try:
+            items = list(api.list_datasets(search=term, sort="downloads", limit=max_results * 2,
+                                           full=True, token=False))
+            if any(not getattr(item, "gated", False) and not getattr(item, "private", False) for item in items):
+                break
+        except Exception as e:
+            warnings.warn(f"HuggingFace search failed: {e}")
+            break
 
     results: list[CandidateDataset] = []
-    for item in list(items)[:max_results]:
+    for item in items:
         ds_id = getattr(item, "id", None)
-        if not ds_id:
+        if not ds_id or getattr(item, "gated", False) or getattr(item, "private", False):
             continue
 
-        def make_loader(ds_id=ds_id):
-            def _load() -> tuple[pd.DataFrame, dict[str, Any]]:
-                ds = load_dataset(ds_id, split="train")
-                df = ds.to_pandas()
-                if len(df) > MAX_DOWNLOAD_ROWS:
-                    df = df.sample(MAX_DOWNLOAD_ROWS, random_state=42)
-                meta = {
-                    "hf_id": ds_id,
-                    "format": "hf_dataset",
-                    "n_rows_actual": int(df.shape[0]),
-                    "n_columns_actual": int(df.shape[1]),
-                }
-                return df, meta
-
-            return _load
-
+        card = getattr(item, "card_data", None)
+        license_name = getattr(card, "license", None)
+        if isinstance(license_name, list):
+            license_name = ", ".join(str(v) for v in license_name)
         results.append(
             CandidateDataset(
                 name=ds_id,
                 source="huggingface",
                 url=f"https://huggingface.co/datasets/{ds_id}",
                 description=getattr(item, "description", None),
-                license=getattr(item, "license", None),
+                license=license_name,
                 format="hf_dataset",
-                loader=make_loader(),
+                extra={"downloads": getattr(item, "downloads", None),
+                       "tags": list(getattr(item, "tags", None) or [])[:16]},
+                loader=lambda ds_id=ds_id: _load_huggingface(ds_id),
             )
         )
+        if len(results) >= max_results:
+            break
     return results
+
+
+def public_huggingface_candidate(dataset_id: str) -> CandidateDataset | None:
+    """Resolve a specific public dataset through the Hub before offering it."""
+    if not re.fullmatch(r"[\w.-]+/[\w.-]+", dataset_id):
+        return None
+    try:
+        from huggingface_hub import HfApi
+
+        item = HfApi().dataset_info(dataset_id, token=False, timeout=15)
+        if getattr(item, "private", False) or getattr(item, "gated", False):
+            return None
+        license_name = getattr(getattr(item, "card_data", None), "license", None)
+        if isinstance(license_name, list):
+            license_name = ", ".join(license_name)
+        if item.id.lower() == "dair-ai/emotion":
+            license_name = "Educational and research purposes only (dataset card)"
+        return CandidateDataset(name=item.id, source="huggingface",
+                                url=f"https://huggingface.co/datasets/{item.id}",
+                                license=license_name, format="hf_dataset",
+                                description=getattr(item, "description", None),
+                                loader=lambda: _load_huggingface(item.id))
+    except Exception:
+        return None
 
 
 def search_all_sources(

@@ -7,6 +7,7 @@ never a traceback, never a silent accept.
 
 from __future__ import annotations
 
+import csv
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,37 @@ from fastapi import HTTPException
 from backend.config import settings
 
 ALLOWED_SUFFIXES = {".csv", ".parquet", ".pq", ".xlsx", ".xls", ".json"}
+# CSV fields may be long text; don't impose csv.reader’s smaller default limit
+# when the application's existing upload size validation permits them.
+csv.field_size_limit(max(csv.field_size_limit(), settings.max_file_size_mb * 1024 * 1024))
+
+
+def _validate_csv_shape(path: Path) -> None:
+    """Reject ambiguous headers/ragged rows before pandas can rename or shift them."""
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        last_line = ""
+
+        def lines():
+            nonlocal last_line
+            for line in handle:
+                last_line = line
+                yield line
+
+        header = None
+        reader = csv.reader(lines(), strict=True)
+        for row in reader:
+            # Match pandas' skipped blank physical lines, not quoted empty fields.
+            if not row or not last_line.strip():
+                continue
+            if header is None:
+                header = row
+                if len(set(header)) != len(header):
+                    raise ValueError("Duplicate CSV column names are ambiguous; give each column a unique name.")
+            elif len(row) != len(header):
+                raise ValueError(
+                    f"CSV record ending at line {reader.line_num} has {len(row)} fields; "
+                    f"expected {len(header)}. Represent a missing field with an empty comma-separated value."
+                )
 
 
 def check_filename(filename: str | None) -> str:
@@ -55,6 +87,7 @@ def read_tabular(path: str | Path) -> pd.DataFrame:
         elif p.suffix.lower() == ".json":
             df = pd.read_json(p)
         else:
+            _validate_csv_shape(p)
             df = pd.read_csv(p)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not parse {p.name}: {exc}") from exc

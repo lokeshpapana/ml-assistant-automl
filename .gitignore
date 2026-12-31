@@ -62,3 +62,11 @@ Thumbs.db
 # ---- Backups ----
 *.bak
 *~
+
+# Current workspace private artifacts
+.venv
+*.pyc
+.cloud_demo_data/
+.automl-owner-auth.json
+owner-auth.json
+*.auth.json

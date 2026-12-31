@@ -36,6 +36,7 @@ from backend.project_planning import can_start_project, restore_requirements, sa
 from backend.ws_bus import get_event_bus
 
 IDLE = "IDLE"
+STARTING = "STARTING"
 INTERVIEW = "INTERVIEW"
 DATA_FETCH = "DATA_FETCH"
 RESEARCH = "RESEARCH"
@@ -160,7 +161,7 @@ class AutoMLOrchestrator:
     def start(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         """Begin a campaign. Config is optional; falls back to interview defaults."""
         with self._lock:
-            if self.state in (TRAINING, DATA_FETCH, RESEARCH):
+            if self.state in (STARTING, TRAINING, DATA_FETCH, RESEARCH):
                 return {"status": "busy", "state": self.state}
 
             incoming = config or {}
@@ -276,6 +277,7 @@ class AutoMLOrchestrator:
                 self.requirements.dataset_source = "upload"
                 self.requirements.dataset_path = self.upload_path
 
+            self.state = STARTING
             self._emit({"type": "status", "state": "STARTING", "message": "Orchestrator starting…"})
             self._emit(
                 {
@@ -304,7 +306,7 @@ class AutoMLOrchestrator:
         so resumed work continues instead of repeating (or restarting from
         scratch). The new run records ``resumes_run_id`` for lineage.
         """
-        if self.state in (TRAINING, DATA_FETCH, RESEARCH):
+        if self.state in (STARTING, TRAINING, DATA_FETCH, RESEARCH):
             return {"status": "busy", "state": self.state}
         if not run_id:
             for status in ("paused", "failed", "running", "done"):
@@ -348,6 +350,11 @@ class AutoMLOrchestrator:
         return {**result, "resumed_from": run_id, "resume_index": done}
 
     def request_stop(self, reason: str = "user-requested") -> None:
+        with self._lock:
+            if self.state not in (STARTING, TRAINING, DATA_FETCH, RESEARCH):
+                return
+            # The worker checks this event between steps; logging alone never pauses it.
+            self.stop_event.set()
         self._emit(
             {
                 "type": "status",
@@ -803,7 +810,7 @@ class AutoMLOrchestrator:
                     agent="project_evaluator",
                 )
                 return {"status": "ok"}
-            if self.state in (TRAINING, RESEARCH, DATA_FETCH):
+            if self.state in (STARTING, TRAINING, RESEARCH, DATA_FETCH):
                 if text.strip().lower() in {"stop", "stop training", "halt", "pause"}:
                     self.request_stop("chat-command")
                     return {"status": "stop_signal_sent"}

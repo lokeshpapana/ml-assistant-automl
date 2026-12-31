@@ -4,33 +4,47 @@ FastAPI-based backend for the ML Assistant platform.
 
 ## Quick Start
 
-The interactive workspace uses the shared provider configured by
-`LLM_PROVIDER`. For free cloud inference, choose Cloudflare Workers AI or Groq;
-for fully offline use, select Ollama. See the repository's
-[`LLM_PROVIDER_SETUP.md`](../LLM_PROVIDER_SETUP.md) for current model catalogs,
-free-tier quotas, local setup, and backend-only secret handling.
+The authenticated interactive workspace starts in deterministic Local mode. Local
+training and saved-model prediction need no provider key. For optional cloud
+research and chat, configure credentials only on the backend, then select the
+provider using the AI status pill and confirm cloud sharing/free-only access.
+
+Use the following server-side configuration names (never put real values in
+source, chat, UI fields, or a public repository):
+
+| Provider | Server settings |
+| --- | --- |
+| Cloudflare | CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_API_TOKEN, CLOUDFLARE_MODEL |
+| Groq | GROQ_API_KEY, GROQ_MODEL (choose a listed free chat model in the UI) |
+| NVIDIA NIM | NVIDIA_API_KEY, NVIDIA_MODEL (exactly one of the IDs below) |
+| Ollama | OLLAMA_BASE_URL, OLLAMA_MODEL |
+
+NVIDIA model options from the official developer catalog:
+- `nvidia/nemotron-3.5-super-vl-120b-a12b` ([advanced research](https://build.nvidia.com/nvidia/nemotron-3.5-super-vl-120b-a12b))
+- `nvidia/nemotron-3.5-lightning-30b-a3b` ([lighter](https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b))
+
+NVIDIA requests use a fixed HTTPS endpoint, no retries, bounded inputs/output and
+no automatic cloud fallback. Provider selection and status alone do not call
+hosted providers. The app cannot verify current account quota or prevent billing
+if the account is not free-only; confirm that separately before enabling hosted
+AI. Prompts, conversation and relevant workspace context may leave the device.
+The workspace returns to Local on restart; click Use Local anytime.
 
 ### Start the workspace on Windows
 
-From the repository root, copy `backend/.env.example` to `backend/.env`, set a
-free provider/model or configure Ollama, then run:
+Use the existing owner-authenticated loopback launcher, or from a prepared
+source directory and environment:
 
 ```powershell
 $env:HOST = "127.0.0.1"
-python run_server.py
-```
-
-Open `http://127.0.0.1:8000/workspace`. To start the API directly without the
-Ollama warm-up helper:
-
-```powershell
+$env:LLM_PROVIDER = "local"
+$env:LLM_FALLBACK_PROVIDER = "none"
 python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-The server reads configuration from `backend/.env`; keep provider credentials
-out of frontend files and public repositories. See the repository's
-[`DEPLOYMENT.md`](../DEPLOYMENT.md) before exposing the unauthenticated API to
-the public internet.
+Open `http://127.0.0.1:8000/workspace`. Credentials may come from server-side
+environment variables or an untracked `backend/.env`. Do not expose the
+loopback-only workspace publicly.
 
 ### Prerequisites
 - Python 3.11+
