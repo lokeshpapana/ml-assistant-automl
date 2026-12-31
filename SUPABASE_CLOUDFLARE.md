@@ -85,3 +85,37 @@ account/anonymous denial, session expiry and logout, both RLS policies with
 two disposable identities, upload/readback using synthetic data, actual
 browser behavior, and protected ingress. The offline tests simulate the
 Supabase interface; they do not prove a deployed Supabase project.
+
+## Optional Google / GitHub verified social sign-in
+
+This does not replace the working password path. The app uses a one-time,
+server-side PKCE verifier and an HttpOnly Lax flow cookie; the callback exchanges
+the code through Supabase, independently retrieves the verified user, checks the
+exact existing owner UUID and selected provider identity, then issues the same
+opaque local session. No Google/GitHub access tokens are retained, nor are
+repository, Drive or other unrelated permissions requested.
+
+Before enabling a provider:
+- Create that provider's OAuth application (Google Auth Platform OAuth web
+  client or a GitHub OAuth App) with the callback shown in **Supabase
+  Authentication → Sign In / Providers**. Enter its client ID and secret in
+  Supabase, not this source repository. Google may require consent-screen
+  branding / test users. GitHub should provide a verified email matching the
+  intended existing account. Do not enable arbitrary public signup or manual
+  linking to make a different account work.
+- Add the exact application callback, e.g.
+  `http://127.0.0.1:8769/auth/oauth/callback` for local review, to Supabase's
+  Redirect URLs. For deployment use the exact verified HTTPS Cloudflare origin
+  and callback. No wildcard redirects. Keep site URL appropriate for the deployment.
+- Set `AUTOML_SUPABASE_OAUTH_PROVIDERS=google,github` (only actually configured
+  providers) and `AUTOML_SUPABASE_OAUTH_ORIGIN` to the precise loopback or HTTPS
+  origin. Run a single process for the in-memory five-minute PKCE flow state.
+  Do not log callback query strings (e.g. uvicorn `--no-access-log`).
+- Verify each provider's live consent and return, exact owner UUID, expired or
+  replayed code rejection, wrong account denial, logout, and a cloud storage
+  receipt. Offline HTTP mocks are not evidence of live provider configuration.
+
+References: [Google setup](https://supabase.com/docs/guides/auth/social-sign-in/auth-google),
+[GitHub setup](https://supabase.com/docs/guides/auth/social-sign-in/auth-github),
+[PKCE](https://supabase.com/docs/guides/auth/sessions/pkce-flow),
+[redirect URLs](https://supabase.com/docs/guides/auth/redirect-urls).

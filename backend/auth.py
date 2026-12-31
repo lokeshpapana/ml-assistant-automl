@@ -252,6 +252,8 @@ class OwnerAuthMiddleware:
         public = not is_ws and (
             (path == "/auth/login" and method in ("GET", "POST"))
             or (path == "/auth/status" and method == "GET")
+            or (path in ("/auth/oauth/google", "/auth/oauth/github") and method == "POST")
+            or (path == "/auth/oauth/callback" and method == "GET")
             or (path == "/health" and method == "GET")
         )
         if internal and not owner_auth.valid(token):

@@ -59,13 +59,13 @@ def headers(config: CloudConfig, token: str | None = None) -> dict[str, str]:
     return result
 
 
-async def sign_in(config: CloudConfig, email: str, password: str) -> CloudIdentity | None:
+async def _exchange(config: CloudConfig, grant: str, payload: dict,
+                    provider: str | None = None) -> CloudIdentity | None:
     """Verify the account through Auth, not locally decoded untrusted JWTs."""
     try:
         async with client() as http:
             response = await http.post(config.url + "/auth/v1/token",
-                params={"grant_type": "password"}, headers=headers(config),
-                json={"email": email, "password": password})
+                params={"grant_type": grant}, headers=headers(config), json=payload)
             if response.status_code in (400, 401, 403):
                 return None
             if response.status_code != 200:
@@ -83,10 +83,25 @@ async def sign_in(config: CloudConfig, email: str, password: str) -> CloudIdenti
             user = verified.json()
             if not isinstance(user, dict) or user.get("id") != config.owner_id or not user.get("email_confirmed_at"):
                 return None
-            # No refresh token is retained or sent to the browser.
+            if provider:
+                identities = user.get("identities")
+                if not isinstance(identities, list) or not any(
+                    isinstance(item, dict) and item.get("provider") == provider for item in identities
+                ):
+                    return None
+            # No refresh or third-party provider tokens are retained.
             return CloudIdentity(config, token, min(expiry, 3600))
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise CloudError("Identity service unavailable.") from exc
+
+
+async def sign_in(config: CloudConfig, email: str, password: str) -> CloudIdentity | None:
+    return await _exchange(config, "password", {"email": email, "password": password})
+
+
+async def exchange_oauth_code(config: CloudConfig, code: str, verifier: str,
+                              provider: str) -> CloudIdentity | None:
+    return await _exchange(config, "pkce", {"auth_code": code, "code_verifier": verifier}, provider)
 
 
 BUCKET = "automl-private-data"

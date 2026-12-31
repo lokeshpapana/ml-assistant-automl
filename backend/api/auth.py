@@ -3,8 +3,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from backend.auth import COOKIE, SESSION_SECONDS, owner_auth
-from backend.supabase_cloud import cloud_config
-from backend import turnstile
+from backend.supabase_cloud import cloud_config, CloudError, exchange_oauth_code
+from backend import turnstile, social_auth
 
 router = APIRouter(include_in_schema=False)
 
@@ -44,6 +44,24 @@ p{color:#c5c8d3;line-height:1.5}.error{color:#ffb4a9}
         page = page.replace('</head>', '<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script></head>')
         page = page.replace('<button type="submit">', '<div class="cf-turnstile" data-sitekey="' + challenge.site_key + '" data-action="automl_login"></div><button type="submit">')
         csp += "; script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com"
+    try:
+        social = social_auth.config()
+    except ValueError:
+        social = None
+    if cloud and social and status != 503:
+        widget = ('<div class="cf-turnstile" data-sitekey="' + challenge.site_key
+                  + '" data-action="automl_login"></div>') if challenge else ""
+        buttons = "".join(
+            '<form action="/auth/oauth/' + provider + '" method="post">' + widget +
+            '<button type="submit" style="background:#303649;border:1px solid #606781">Continue with ' +
+            social_auth.PROVIDERS[provider] + '</button></form>' for provider in social.providers
+        )
+        page = page.replace("</main>", "<p>Or continue with your verified account:</p>" + buttons + "</main>")
+        # Chrome enforces form-action on redirects too. Only allow the exact
+        # configured Auth origin and the selected identity providers.
+        destinations = {"google": "https://accounts.google.com", "github": "https://github.com"}
+        csp = csp.replace("form-action 'self'", "form-action 'self' " + social.cloud.url + " " +
+                          " ".join(destinations[p] for p in social.providers))
     return HTMLResponse(page, status_code=status, headers={"Content-Security-Policy": csp})
 
 
@@ -85,11 +103,85 @@ async def login(request: Request):
         messages = {401: "Incorrect credentials or account not authorized.", 429: "Too many attempts. Try again in one minute.",
                     503: "Sign-in unavailable. Check the workspace configuration."}
         return _login_page(messages.get(code, "Unable to sign in."), code)
+    return _signed_in(request, token)
+
+
+def _signed_in(request: Request, token: str):
     owner_auth.revoke(request.cookies.get(COOKIE))
     response = RedirectResponse("/static/workspace.html", status_code=303)
     identity = owner_auth.cloud_identity(token)
     response.set_cookie(COOKIE, token, max_age=identity.expires_in if identity else SESSION_SECONDS, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https", path="/")
+    return response
+
+
+def _oauth_config(request: Request):
+    if request.scope.get("automl_internal_marker") is not None:
+        return None
+    try:
+        cfg = social_auth.config()
+    except ValueError:
+        return None
+    origin = f"{request.url.scheme}://{request.url.netloc}"
+    return cfg if cfg and origin == cfg.origin else None
+
+
+@router.post("/auth/oauth/{provider}")
+async def oauth_start(provider: str, request: Request):
+    cfg = _oauth_config(request)
+    if not cfg or provider not in cfg.providers:
+        return _login_page("Social sign-in is not configured.", 404)
+    if owner_auth.valid(request.cookies.get(COOKIE)):
+        return RedirectResponse("/static/workspace.html", status_code=303)
+    try:
+        challenge = turnstile.config()
+    except ValueError:
+        return _login_page("Login protection unavailable.", 503)
+    if challenge:
+        if request.headers.get("content-type", "").split(";")[0] != "application/x-www-form-urlencoded":
+            return _login_page("Verification required.", 403)
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 8192:
+                return _login_page("Invalid verification request.", 400)
+            body.extend(chunk)
+        from urllib.parse import parse_qs
+        try:
+            values = parse_qs(body.decode("utf-8"), max_num_fields=1, strict_parsing=True).get("cf-turnstile-response", [])
+        except (ValueError, UnicodeError):
+            values = []
+        if len(values) != 1 or not await turnstile.verify(challenge, values[0]):
+            return _login_page("Verification failed. Please try again.", 403)
+    flow = social_auth.begin(cfg, provider, request.cookies.get(social_auth.COOKIE))
+    if not flow:
+        return _login_page("Too many sign-in attempts. Try again shortly.", 429)
+    state, url = flow
+    response = RedirectResponse(url, status_code=303)
+    response.set_cookie(social_auth.COOKIE, state, httponly=True, samesite="lax",
+                        secure=request.url.scheme == "https", path="/auth/oauth",
+                        max_age=social_auth.LIFETIME)
+    return response
+
+
+@router.get("/auth/oauth/callback")
+async def oauth_callback(request: Request):
+    cfg = _oauth_config(request)
+    flow = social_auth.consume(cfg, request.cookies.get(social_auth.COOKIE)) if cfg else None
+    codes = request.query_params.getlist("code")
+    # Never reflect provider errors, codes, provider JWTs or tokens in HTML.
+    if not flow or len(codes) != 1 or not 1 <= len(codes[0]) <= 2048 or "error" in request.query_params:
+        response = _login_page("Social sign-in expired or was cancelled. Please start again.", 401)
+    else:
+        try:
+            account = await exchange_oauth_code(cfg.cloud, codes[0], flow.verifier, flow.provider)
+        except CloudError:
+            account = None
+        if account is None:
+            response = _login_page("This verified account is not authorized, or sign-in failed.", 401)
+        else:
+            response = _signed_in(request, owner_auth._new_session(account))
+    response.delete_cookie(social_auth.COOKIE, path="/auth/oauth", httponly=True,
+                           samesite="lax", secure=request.url.scheme == "https")
     return response
 
 
