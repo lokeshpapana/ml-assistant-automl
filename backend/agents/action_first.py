@@ -365,6 +365,11 @@ async def execute_local_action(message: str, project_id: str, session_id: str, p
                 else:
                     current = [row for row in rows if str(row.session_id) == session_id]
                     rows = current or rows
+                from backend.research.dataset_sample import is_discovery_sample
+                discovery_only = [row for row in rows if is_discovery_sample(row.profile)]
+                rows = [row for row in rows if not is_discovery_sample(row.profile)]
+                if not rows and discovery_only:
+                    return "The matching public sample is for inspection only, not a representative training dataset. Acquire and validate a full dataset before training. No training started."
                 if not rows:
                     return "No matching ready dataset is attached in this project. Attach a CSV in chat, then ask me to train it."
                 if len(rows) != 1:

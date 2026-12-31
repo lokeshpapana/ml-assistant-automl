@@ -101,6 +101,10 @@ def main():
                     button = page.locator("#chatSugs").get_by_role("button", name="Run local demo", exact=True)
                     button.wait_for(state="visible", timeout=30000)
                     page.wait_for_function("document.getElementById('sendBtn').disabled === false")
+                    page.locator("#chatSugs").get_by_role("button", name="Find public datasets", exact=True).click()
+                    assert page.locator("#chatInput").input_value() == "Find datasets for: "
+                    assert not page.locator("#chatThread .msg").count()
+                    page.locator("#chatInput").fill("")
                     started = time.monotonic()
                     button.click()
                     page.locator("#chatThread").get_by_text("Experiment completed", exact=True).wait_for(timeout=120000)
@@ -115,7 +119,16 @@ def main():
                     page.reload(wait_until="domcontentloaded")
                     page.locator("#chatThread").get_by_text("Experiment completed", exact=True).wait_for(timeout=30000)
                     assert "Prediction executed" in page.locator("#chatThread").inner_text()
-                    print("UI smoke: one actual button click, persisted receipt after reload; no page errors")
+                    for question, evidence in (("List datasets", "Datasets in this project"),
+                                               ("Show dataset profile", "280 rows"),
+                                               ("Show saved run metrics", "Recorded held-out metrics"),
+                                               ("Show run status", "Latest saved run")):
+                        page.locator("#chatInput").fill(question)
+                        page.locator("#sendBtn").click()
+                        page.locator("#chatThread .msg.a").last.get_by_text(evidence, exact=False).wait_for(timeout=30000)
+                        page.wait_for_function("document.getElementById('sendBtn').disabled === false")
+                    assert len(authenticated_request("/runs?project_id=" + pid)["runs"]) == 1
+                    print("UI smoke: public search drafts; four model-free reads; one actual training click; persisted receipt; no page errors")
                     print("UI elapsed:", round(elapsed, 3), "s; held-out metrics:", records[0]["best"]["metrics"])
                     # Real interactive disambiguation: one uploaded dataset
                     # selection and one target selection, then automatic training.

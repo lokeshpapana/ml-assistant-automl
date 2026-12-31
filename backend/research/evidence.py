@@ -22,6 +22,7 @@ from backend.config import settings
 from backend.research import arxiv_client
 
 MAX_SOURCES = 6
+EUROPE_PMC = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
 DOI = re.compile(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", re.I)
 ARXIV = re.compile(r"(?:\d{4}\.\d{4,5}|[a-z-]+(?:\.[A-Z]{2})?/\d{7})(?:v\d+)?", re.I)
 
@@ -40,6 +41,9 @@ def _identity(paper: dict) -> tuple[str, str] | None:
         u = urlparse(raw)
     except ValueError:
         return None
+    pmid = str(paper.get("pmid") or "")
+    if paper.get("source") == "europe_pmc" and re.fullmatch(r"[1-9][0-9]{0,9}", pmid):
+        return "pmid", pmid
     doi = str(paper.get("doi") or "").strip()
     if u.scheme == "https" and u.hostname in {"doi.org", "dx.doi.org"}:
         doi = u.path.lstrip("/")
@@ -62,7 +66,52 @@ def _base_arxiv(value: str) -> str:
     return re.sub(r"v\d+$", "", value.lower())
 
 
+def _epmc_json(client: httpx.Client, query: str, limit: int) -> list[dict]:
+    params = {"query": query, "format": "json", "resultType": "core", "pageSize": limit}
+    with client.stream("GET", EUROPE_PMC, params=params, follow_redirects=False) as response:
+        response.raise_for_status()
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            if len(body) + len(chunk) > 1_500_000:
+                raise ValueError("Literature metadata response exceeded its configured bound.")
+            body.extend(chunk)
+    results = json.loads(body).get("resultList", {}).get("result", [])
+    if not isinstance(results, list):
+        raise ValueError("Invalid Europe PMC metadata.")
+    return [r for r in results[:limit] if isinstance(r, dict)]
+
+
+def search_europe_pmc(query: str, limit: int = 3) -> list[dict]:
+    """No-key additional life-science literature path, restricted to PubMed IDs."""
+    # Do not pass raw query operators to the service.
+    phrase = " ".join(re.findall(r"[\w-]+", query))[:250]
+    if not phrase:
+        return []
+    with httpx.Client(timeout=min(float(settings.research_request_timeout), 8.0),
+                      trust_env=False, follow_redirects=False,
+                      headers={"User-Agent": "AutoML-Research-Evidence/1.1"}) as client:
+        results = _epmc_json(client, f'SRC:MED AND "{phrase}"', min(max(1, limit), 4))
+    return [{"title": _plain(r.get("title"), 400), "pmid": str(r["id"]),
+             "source": "europe_pmc", "paper_id": str(r["id"])}
+            for r in results if r.get("source") == "MED"
+            and re.fullmatch(r"[1-9][0-9]{0,9}", str(r.get("id") or ""))
+            and _plain(r.get("title"), 400)]
+
+
 def _lookup(kind: str, identifier: str, client: httpx.Client) -> dict | None:
+    if kind == "pmid":
+        query = f"SRC:MED AND EXT_ID:{identifier}"
+        for p in _epmc_json(client, query, 2):
+            if p.get("source") != "MED" or str(p.get("id")) != identifier:
+                continue
+            return {"identifier": identifier, "title": _plain(p.get("title"), 400),
+                    "abstract": _plain(p.get("abstractText"), 1600),
+                    "year": _plain(p.get("pubYear"), 4) or None,
+                    "source_url": f"https://europepmc.org/article/MED/{identifier}",
+                    "verification_endpoint": EUROPE_PMC + "?query=" + quote(query, safe=""),
+                    "authority": "Europe PMC exact PubMed identifier",
+                    "metadata_type": _plain(p.get("pubType"), 100)}
+        return None
     if kind == "doi":
         r = client.get("https://api.crossref.org/works/" + quote(identifier, safe=""))
         r.raise_for_status()
@@ -116,7 +165,7 @@ def verify_candidates(papers: list[dict], *, client: httpx.Client | None = None)
                    "discovery_source": _plain(p.get("source"), 100),
                    "checked_at": datetime.now(timezone.utc).isoformat(),
                    "status": "unverified", "evidence_level": "search_metadata_only",
-                   "reason": "No supported exact DOI or arXiv identifier."}
+                   "reason": "No supported exact DOI, arXiv or PubMed identifier."}
             if identity:
                 rec["identifier_type"], rec["requested_identifier"] = identity
                 try:
@@ -143,33 +192,45 @@ def verify_candidates(papers: list[dict], *, client: httpx.Client | None = None)
     return records
 
 
-async def collect_evidence(query: str) -> dict:
+def public_research_topic(query: str) -> str:
     query = " ".join(query.split())
     if not 3 <= len(query) <= 250:
         raise ValueError("Enter a public research topic of 3 to 250 characters.")
-    if re.search(r"(?i)(?:nvapi-|gsk_|sk-|ghp_|github_pat_|Bearer\s+|api[_ -]?key\s*[:=]|password\s*[:=])", query):
-        raise ValueError("Remove credential-like text from the public topic.")
+    from backend.research.dataset_catalog import SECRET
+    if SECRET.search(query) or query.startswith(("/", "~", ".")):
+        raise ValueError("Remove credential-like text, personal contact details, URLs or local paths from the public topic.")
+    return query
+
+
+async def collect_evidence(query: str) -> dict:
+    query = public_research_topic(query)
     # Public literature terms only; no project data, chat history or credentials.
     async def search(fn, *args):
         try:
-            return await asyncio.wait_for(asyncio.to_thread(fn, *args), 23)
+            rows = await asyncio.wait_for(asyncio.to_thread(fn, *args), 23)
+            return rows, "records_returned" if rows else "no_records_returned"
         except Exception:
-            return []
-    primary, crossref = await asyncio.gather(
+            return [], "unavailable"
+    outcomes = await asyncio.gather(
         search(arxiv_client.search_papers, query, "", 4),
-        search(arxiv_client.search_crossref, query, 4))
-    # Balance two retrieval paths; no unbounded fallback loop.
-    candidates = [p for pair in zip(primary, crossref) for p in pair]
-    candidates.extend(primary[len(crossref):])
-    candidates.extend(crossref[len(primary):])
+        search(arxiv_client.search_crossref, query, 4),
+        search(search_europe_pmc, query, 3))
+    # Balance independent discovery paths without unbounded fallback.
+    groups = tuple(rows for rows, _ in outcomes)
+    primary, crossref, epmc = groups
+    candidates = [group[i] for i in range(max(map(len, groups))) for group in groups if i < len(group)]
+    verification = "complete"
     try:
         records = await asyncio.wait_for(asyncio.to_thread(verify_candidates, candidates[:12]), 50)
     except TimeoutError:
         records = []
+        verification = "timed_out"
     return {
         "schema_version": 1, "report_id": str(uuid.uuid4()), "query": query,
         "checked_at": datetime.now(timezone.utc).isoformat(),
-        "discovery": {"primary_count": len(primary), "crossref_count": len(crossref)},
+        "discovery": {"primary_count": len(primary), "crossref_count": len(crossref), "europe_pmc_count": len(epmc)},
+        "discovery_status": {name: outcome[1] for name, outcome in zip(("primary", "crossref", "europe_pmc"), outcomes)},
+        "verification_status": verification,
         "sources": records,
         "limitations": "Exact source identity is not scientific validation. Abstracts and metadata do not establish benchmark correctness, peer review, or reproducibility. No full papers or new experiments were evaluated.",
     }
@@ -229,9 +290,19 @@ def render_report(report: dict) -> str:
     lines = [f"**Research evidence receipt** — {len(verified)}/{len(sources)} source identities verified.",
              f"Public topic: {_safe_markdown(report['query'])}",
              f"Report ID: `{report['report_id']}`. Checked {report['checked_at']}."]
+    discovery = report.get("discovery")
+    if discovery:
+        lines.append("Discovery: " + "; ".join(f"{k.removesuffix('_count').replace('_', ' ')}: {v}" for k, v in discovery.items()) + ".")
+    if report.get("discovery_status"):
+        lines.append("Source availability: " + "; ".join(f"{key}: {value.replace('_', ' ')}" for key, value in report["discovery_status"].items()) + ".")
+    if not sources:
+        lines.append("No verified catalog records returned. Sources may be unavailable; this is not proof that no relevant research exists.")
+    if report.get("verification_status") == "timed_out":
+        lines.append("Source verification timed out; no verified identities are claimed.")
     for r in sources:
         if r["status"] == "identity_verified":
-            lines.append(f"- {r['evidence_id']}: [{_safe_markdown(r['title'])}]({r['source_url']}) — {r['authority']}; {r['evidence_level']}; metadata SHA-256 `{r['metadata_sha256'][:12]}…`.")
+            year = f"; year {_safe_markdown(r['year'])}" if r.get("year") else ""
+            lines.append(f"- {r['evidence_id']}: [{_safe_markdown(r['title'])}]({r['source_url']}) — {r['authority']}; {r['evidence_level']}{year}; metadata SHA-256 `{r['metadata_sha256'][:12]}…`.")
         else:
             lines.append(f"- {r['evidence_id']}: {_safe_markdown(r['candidate_title'])} — {r['status']}. {r['reason']}")
     synthesis = report.get("synthesis") or {}

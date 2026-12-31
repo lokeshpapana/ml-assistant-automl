@@ -45,7 +45,9 @@ function richText(text) {
       else {
         const link = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
         const url = link && link[2];
-        if (url && /^(https?:\/\/|#\/projects\/|\/(?:projects|automl)\/)/i.test(url))
+        if (url && (/^(https?:\/\/|#\/projects\/|\/(?:projects|automl)\/)/i.test(url) ||
+          /^\/sessions\/[0-9a-f-]{36}\/(?:research|dataset)-evidence\/[0-9a-f-]{36}\?project_id=[0-9a-f-]{36}$/i.test(url) ||
+          /^\/datasets\/[0-9a-f-]{36}$/i.test(url)))
           out += '<a href="' + esc(url) + '"' + (url.startsWith("#/") ? "" : ' target="_blank" rel="noopener noreferrer"') + '>' + esc(link[1]) + "</a>";
         else out += esc(token);
       }
@@ -275,7 +277,12 @@ function renderSugs(list) {
 function suggestFor(agentText) {
   const t = String(agentText || "").toLowerCase();
   let out = [];
-  if (t.includes("reply with a number or exact name. no training started.")) {
+  const gather = String(agentText || "").match(/^To gather this sample, reply: (Confirm gather sample D[1-9][0-9]*)[.! ]*$/m);
+  const availableSamples = String(agentText || "").match(/^Available sample actions: (.+)\. Select one to review what would be downloaded\.$/m);
+  if (gather) out = [["Confirm public sample", gather[1], 1], ["Cancel gathering", "Cancel gather sample"]];
+  else if (availableSamples) out = [...availableSamples[1].matchAll(/\*\*(Gather sample D[1-9])\*\*/g)]
+    .map(match => [match[1], match[1], 1]);
+  else if (t.includes("reply with a number or exact name. no training started.")) {
     out = String(agentText || "").split(/\r?\n/).map(line => line.match(/^(\d+)\.\s+(.+)$/))
       .filter(Boolean).slice(0, 20).map(match => [match[2], match[1], 1]);
   }
@@ -293,10 +300,21 @@ function suggestFor(agentText) {
   else if (/metric|train towards/.test(t)) out = [["accuracy 0.90", "accuracy >= 0.90"], ["f1 0.85", "f1 >= 0.85"], ["RMSE 1.2", "rmse <= 1.2"], ["auto", "auto"]];
   else if (/how many rows|row cap|cap/.test(t)) out = [["5k rows", "5000 rows"], ["50k rows", "50000 rows"], ["auto", "auto"]];
   else if (/which column|predict\?|target column|detect/.test(t)) out = [["auto-detect", "auto"]];
-  else if (/data source|where.*data|dataset/.test(t)) out = [["Run local demo", "Run the synthetic classification demo", 1], ["I'll upload a file", "I will upload a file"], ["OpenML", "search openml"]];
+  else if (/data source|where.*data|dataset/.test(t)) out = [
+    ["List datasets", "List datasets"], ["Dataset details", "Show dataset profile"],
+    ["Find public datasets", "Find datasets for: ", "draft"],
+    ["Run local demo", "Run the synthetic classification demo", 1],
+    ["I'll upload a file", "I will upload a file"], ["OpenML", "search openml"]
+  ];
   else if (/what.*(task|build|goal)|describe your/.test(t)) out = [
     ["Classify demo data", "Classify the demo synthetic dataset"],
     ["Predict house prices", "Predict house prices from property data"]];
+  if (!out.length) out = [
+    ["Research evidence", "Research evidence: ", "draft"],
+    ["Find public datasets", "Find datasets for: ", "draft"],
+    ["Saved metrics", "Show saved run metrics"],
+    ["Run status", "Show run status"]
+  ];
   renderSugs(out);
 }
 
@@ -313,11 +331,15 @@ PAGES.chat = async function () {
   renderSugs(goal ? [
     ["Research and train", "Research and train for this project", 1],
     ["Research evidence", "Research evidence: ", "draft"],
+    ["Find public datasets", "Find datasets for: ", "draft"],
+    ["List datasets", "List datasets"],
     ["Run local demo", "Run the synthetic classification demo", 1],
     ["Train attached data", "Train my uploaded dataset to predict ", "draft"],
     ["Explain this project", "Explain this project"],
   ] : [
     ["Research evidence", "Research evidence: ", "draft"],
+    ["Find public datasets", "Find datasets for: ", "draft"],
+    ["List datasets", "List datasets"],
     ["Run local demo", "Run the synthetic classification demo", 1],
     ["Train attached data", "Train my uploaded dataset to predict ", "draft"],
     ["Text classification example", "Build a model to classify emotions like anger or sadness in sentences for research. Optimize macro F1.", "draft"],

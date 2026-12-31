@@ -500,8 +500,9 @@ class MLWorkflow:
                 async with async_session_maker() as db:
                     rows = (await db.execute(select(Dataset).where(Dataset.project_id == uuid.UUID(project_id))
                             .where(Dataset.status == DatasetStatus.READY).limit(30))).scalars().all()
+                from backend.research.dataset_sample import is_discovery_sample
                 for row in rows:
-                    if Path(row.file_path).is_file():
+                    if not is_discovery_sample(row.profile) and Path(row.file_path).is_file():
                         origin = (row.profile or {}).get("source")
                         candidates.append(({**(origin if isinstance(origin, dict) else {}),
                                             "name": row.name, "source": "project", "rows": row.rows,

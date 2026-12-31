@@ -29,6 +29,11 @@ async def create_experiment(
     if not dataset or dataset.project_id != project_id:
         raise HTTPException(status_code=404, detail="Dataset not found in this project")
 
+    from backend.research.dataset_sample import is_discovery_sample
+
+    if is_discovery_sample(dataset.profile):
+        raise HTTPException(status_code=400, detail="Public discovery samples are preview-only, not training datasets.")
+
     experiment = Experiment(
         project_id=project_id,
         dataset_id=experiment_in.dataset_id,

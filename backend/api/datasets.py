@@ -183,6 +183,10 @@ async def stage_dataset(
         raise HTTPException(status_code=404, detail="Dataset not found")
     if dataset.project_id != project_id:
         raise HTTPException(status_code=400, detail="Dataset does not belong to this project")
+    from backend.research.dataset_sample import is_discovery_sample
+
+    if is_discovery_sample(dataset.profile):
+        raise HTTPException(status_code=400, detail="Public discovery samples are preview-only. Acquire and validate the full dataset before staging.")
     if not dataset.file_path or not Path(dataset.file_path).exists():
         raise HTTPException(status_code=400, detail="Dataset file is missing on disk.")
     orch = get_orchestrator()

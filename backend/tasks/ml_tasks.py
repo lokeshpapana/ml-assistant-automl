@@ -54,6 +54,11 @@ async def _run_experiment_async(
         if not dataset:
             return {"status": "failed", "error": "Dataset not found"}
 
+        from backend.research.dataset_sample import is_discovery_sample
+
+        if is_discovery_sample(dataset.profile):
+            return {"status": "failed", "error": "Public discovery samples are preview-only."}
+
         try:
             experiment.status = ExperimentStatus.RUNNING
             await db.commit()
@@ -128,6 +133,11 @@ async def _profile_dataset_async(
         dataset = await db.get(Dataset, UUID(dataset_id))
         if not dataset:
             return {"status": "failed", "error": "Dataset not found"}
+
+        from backend.research.dataset_sample import is_discovery_sample
+
+        if is_discovery_sample(dataset.profile):
+            return {"status": "completed", "dataset_id": dataset_id, "profile": dataset.profile}
 
         try:
             from ml.preprocessing.profiler import profile_dataset as ml_profile

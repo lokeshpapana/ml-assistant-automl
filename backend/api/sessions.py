@@ -128,6 +128,20 @@ async def read_research_evidence(session_id: UUID, report_id: UUID, project_id: 
     return receipt
 
 
+@router.get("/{session_id}/dataset-evidence/{report_id}")
+async def read_dataset_evidence(session_id: UUID, report_id: UUID, project_id: UUID) -> dict:
+    """Return metadata-only evidence in the exact project/session."""
+    from backend.research.dataset_receipts import get_dataset_receipt
+
+    try:
+        receipt = await get_dataset_receipt(str(project_id), str(session_id), str(report_id))
+    except ValueError:
+        receipt = None
+    if not receipt:
+        raise HTTPException(status_code=404, detail="Dataset discovery receipt not found in this project/session.")
+    return receipt
+
+
 @router.get("/{session_id}/messages")
 async def session_messages(
     session_id: UUID,

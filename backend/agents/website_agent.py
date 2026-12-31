@@ -245,6 +245,12 @@ class WebsiteAgent:
             if action is not None:
                 return action
 
+        from backend.agents.chat_commands import answer_command
+
+        command = await answer_command(message, project_id, session_id)
+        if command is not None:
+            return command
+
         if project_id:
             from backend.api.models import predict_project_text
 
@@ -285,8 +291,9 @@ class WebsiteAgent:
                 return f"I could not prepare the experiment proposal ({detail[:160]}). No training was started."
 
         if getattr(self.llm, "name", "") == "local":
-            return ("The offline placeholder cannot answer general chat. Configure a provider or start Ollama "
-                    "to use general workspace chat.")
+            return ("Offline mode: general reasoning needs a configured model. I can still run local training, make saved-model "
+                    "predictions, list datasets, inspect saved metrics and search public research metadata "
+                    "from explicit commands. Type **help** to see these actions.")
 
         from backend import runlog
 
@@ -429,6 +436,10 @@ class WebsiteAgent:
                     await self._report_provider_change(notify_progress)
                     calls = []
                 if not calls:
+                    failed = [a for a in actions if a["result"].get("error")
+                              or int(a["result"].get("status_code") or 200) >= 400]
+                    if failed:
+                        return "\n".join(self._fallback_action_summary([a]) for a in failed)
                     if content:
                         content = self._clean_answer(content)
                         if _looks_like_tool_call(content):
@@ -436,8 +447,15 @@ class WebsiteAgent:
                                 "I couldn't safely match that website action, so I made no change. "
                                 "Please tell me what you want to do in plain language."
                             )
+                        if actions and self._contradicts_action_result(content, actions):
+                            return self._fallback_action_summary(actions)
+                        if not actions and not _advice_only(message) and re.match(
+                            r"^(?:please\s+|can you\s+|could you\s+)*(?:create|change|update|set|delete|remove|start|run|train|stop|pause|resume|import|export|download|acquire)\b",
+                            message.strip(), re.I,
+                        ):
+                            return content + "\n\nNo workspace action was executed on this turn."
                         return content
-                    return "I could not form a reliable answer. Could you rephrase what you want me to do?"
+                    return self._fallback_action_summary(actions) if actions else "I could not form a reliable answer. What outcome do you want?"
                 calls = calls[:1]
 
                 messages.append(
@@ -459,7 +477,7 @@ class WebsiteAgent:
                             return await workflow.status(project_id, session_id)
                         if args.get("action") == "plan":
                             goal = str(args.get("objective") or message)
-                            if _advice_only(message):
+                            if not _requests_ml_workflow(message):
                                 return "No experiment was started. " + await workflow.status(project_id, session_id)
                             return await workflow.execute_goal(goal + "\nLatest user request: " + message,
                                                                project_id, session_id, notify_progress)
@@ -501,8 +519,10 @@ class WebsiteAgent:
                         query = {}
                         body = None
 
-                    if not op_id or op_id not in all_operations or not isinstance(path_params, dict) or not isinstance(query, dict):
-                        tool_result: dict[str, Any] = {"error": "Unsupported tool call."}
+                    if not op_id or op_id not in operations or not isinstance(path_params, dict) or not isinstance(query, dict):
+                        tool_result: dict[str, Any] = {"error": "Unsupported or unselected tool call."}
+                    elif all_operations[op_id]["method"] != "GET" and _advice_only(message):
+                        tool_result = {"error": "Advice-only requests cannot change the workspace."}
                     else:
                         if op_id not in all_operations:
                             tool_result = {"error": "That operation is not available in this workspace."}
@@ -556,6 +576,8 @@ class WebsiteAgent:
                                         "result": tool_result,
                                     }
                                 )
+                    if tool_result.get("error") and not any(a["result"] is tool_result for a in actions):
+                        actions.append({"summary": "perform the requested workspace action", "result": tool_result})
                     serialized = json.dumps(tool_result, ensure_ascii=False, default=str)
                     messages.append(
                         {
@@ -700,8 +722,9 @@ class WebsiteAgent:
                 if "multipart/form-data" in (request_body.get("content") or {}):
                     # Uploads require the website's file picker, not model-generated payloads.
                     continue
-                if path in {"/api/chat", "/llm/select"}:
-                    # Only the owner-facing provider controls can grant cloud consent.
+                if (path in {"/api/chat", "/llm/select"} or path.startswith(("/auth/", "/cloud-storage", "/llm/"))):
+                    # Identity, keys, private cloud data transfer and provider consent
+                    # belong to their explicit owner-facing screens, never model tools.
                     continue
                 params = []
                 for param in item.get("parameters") or []:
@@ -1452,6 +1475,36 @@ class WebsiteAgent:
         if operation is None:
             return {"error": "Unknown website operation."}
         path = operation["path"]
+        for field, expected in (("project_id", project_id), ("session_id", session_id)):
+            if expected and any(str(part[field]) != str(expected) for part in (path_params, query, body)
+                                if isinstance(part, dict) and part.get(field) is not None):
+                return {"error": "The tool request does not match the selected project or session."}
+        if path == "/ml/dataset-acquisition/acquire" and isinstance(body, dict):
+            if any(body.get(field) for field in ("local_file_path", "output_dir")):
+                return {"error": "Select or upload a registered workspace dataset; the chat tool cannot use arbitrary filesystem paths."}
+        if project_id:
+            # An owner may have many projects. A model-selected artifact ID does
+            # not authorize crossing the currently selected workspace boundary.
+            from uuid import UUID
+            from backend.database import async_session_maker
+            from backend.database.models import Dataset, Experiment, Model, Run
+            entity_types = {"dataset_id": Dataset, "source_dataset_id": Dataset,
+                            "experiment_id": Experiment, "model_id": Model, "run_id": Run}
+            identifiers = [(entity_types[field], value) for part in (path_params, query, body)
+                           if isinstance(part, dict) for field, value in part.items()
+                           if field in entity_types and value is not None]
+            if identifiers:
+                try:
+                    pid = UUID(str(project_id))
+                    async with async_session_maker() as db:
+                        for entity, value in identifiers:
+                            row = await db.get(entity, str(value) if entity is Run else UUID(str(value)))
+                            if entity is Model and row:
+                                row = await db.get(Experiment, row.experiment_id)
+                            if not row or row.project_id != pid:
+                                return {"error": "The requested record is not in the selected project."}
+                except (ValueError, TypeError):
+                    return {"error": "The requested record identifier is invalid."}
         path_params = dict(path_params)
         for match in re.findall(r"\{([^}]+)\}", path):
             if match not in path_params and match == "project_id" and project_id:
@@ -1569,6 +1622,6 @@ def _confirmation(message: str) -> bool | None:
         return False
     if re.search(r"\b(but|unless|except|wait)\b", text):
         return None
-    if re.match(r"^(yes|y|confirm|confirmed|proceed|go ahead|do it|start|sure|ok|okay)\b", text):
+    if re.fullmatch(r"(?:yes|y|confirm|confirmed|proceed|go ahead|do it|start|sure|ok|okay)(?: please)?", text):
         return True
     return None

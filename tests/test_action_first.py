@@ -103,6 +103,11 @@ with TestClient(app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000), h
     assert "no LLM or external search required" in report and "No external research" in report, report
     assert "Prediction executed" in report and "Synthetic sample" in report, report
     demo = completed(client, pid, "macro_f1", 3)
+    assert "Synthetic classification demo" in chat(client, pid, sid, "List datasets")
+    assert "280 rows" in chat(client, pid, sid, "Show dataset profile")
+    assert "macro_f1" in chat(client, pid, sid, "Show saved run metrics")
+    assert demo["run_id"] in chat(client, pid, sid, "List runs")
+    assert "done" in chat(client, pid, sid, "Show run status")
     assert demo["best"]["model_id"] in report  # exact run artifact, not a later model
     assert demo["best"]["metrics"]["macro_f1"] > 0.7, demo
     result = chat(client, pid, sid, 'Predict with saved model: {"temperature": 25, "load": 0.7}')

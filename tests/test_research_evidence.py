@@ -53,8 +53,13 @@ def test_arxiv_exact_version_and_title():
 def test_empty_and_credential_like_queries(monkeypatch):
     monkeypatch.setattr(evidence.arxiv_client, "search_papers", lambda *args: [])
     monkeypatch.setattr(evidence.arxiv_client, "search_crossref", lambda *args: [])
+    monkeypatch.setattr(evidence, "search_europe_pmc", lambda *args: [])
     report = asyncio.run(evidence.collect_evidence("public ML validation"))
     assert report["sources"] == []
+    assert report["discovery_status"]["europe_pmc"] == "no_records_returned"
+    assert "not proof" in evidence.render_report(report)
+    with pytest.raises(ValueError, match="personal contact"):
+        asyncio.run(evidence.collect_evidence("private contact me@example.invalid"))
     assert asyncio.run(evidence.synthesize(report, object()))["synthesis"]["status"] == "no_verified_sources"
     with pytest.raises(ValueError, match="credential"):
         asyncio.run(evidence.collect_evidence("api_key: token-like"))

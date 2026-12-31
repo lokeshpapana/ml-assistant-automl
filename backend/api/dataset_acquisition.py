@@ -32,6 +32,10 @@ async def acquire(
         ds = await db.get(Dataset, request.source_dataset_id)
         if not ds:
             raise HTTPException(status_code=404, detail="Source dataset not found")
+        from backend.research.dataset_sample import is_discovery_sample
+
+        if is_discovery_sample(ds.profile):
+            raise HTTPException(status_code=400, detail="Public discovery samples are preview-only, not full acquisition inputs.")
         local_path = ds.file_path
 
     project = None

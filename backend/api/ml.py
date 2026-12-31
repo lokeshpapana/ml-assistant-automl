@@ -27,6 +27,12 @@ async def profile_dataset(
     dataset = await db.get(Dataset, dataset_id)
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
+    from backend.research.dataset_sample import is_discovery_sample
+
+    if is_discovery_sample(dataset.profile):
+        # Preserve the exact source audit and do not replace the preview-only marker.
+        return DatasetProfileResponse(dataset_id=dataset.id, profile=dataset.profile,
+                                      profile_generated_at=dataset.updated_at)
 
     if async_mode:
         task = profile_dataset_task.delay(
@@ -79,6 +85,11 @@ async def create_experiment(
     if not dataset or dataset.project_id != project_id:
         raise HTTPException(status_code=404, detail="Dataset not found in this project")
 
+    from backend.research.dataset_sample import is_discovery_sample
+
+    if is_discovery_sample(dataset.profile):
+        raise HTTPException(status_code=400, detail="Public discovery samples are preview-only, not training datasets.")
+
     if dataset.status != DatasetStatus.READY:
         raise HTTPException(
             status_code=400, detail="Dataset must be profiled before running experiments"
@@ -115,6 +126,11 @@ async def run_experiment(
     dataset = await db.get(Dataset, experiment.dataset_id)
     if not dataset:
         raise HTTPException(status_code=404, detail="Dataset not found")
+
+    from backend.research.dataset_sample import is_discovery_sample
+
+    if is_discovery_sample(dataset.profile):
+        raise HTTPException(status_code=400, detail="Public discovery samples are preview-only, not training datasets.")
 
     experiment.config = run_request.model_dump()
     await db.commit()
