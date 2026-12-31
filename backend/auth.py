@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse, RedirectResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from backend.cloudflare_access import access_config, verify_assertion
+from backend.supabase_cloud import CloudIdentity, CloudError, cloud_config, sign_in
 
 COOKIE = "automl_owner"
 SESSION_SECONDS = 8 * 60 * 60
@@ -72,10 +73,13 @@ class OwnerAuth:
     def __init__(self):
         self.sessions: dict[str, float] = {}
         self.attempts: deque[float] = deque()
+        self.cloud_sessions: dict[str, CloudIdentity] = {}
 
     def configured(self) -> bool:
         # Missing or malformed credentials never unlock a workspace.
         try:
+            if cloud_config() is not None:
+                return True
             read_credential(auth_path())
             return True
         except (OSError, TypeError, ValueError, KeyError):
@@ -86,11 +90,17 @@ class OwnerAuth:
             return False
         expiry = self.sessions.get(token, 0)
         if time.monotonic() >= expiry:
-            self.sessions.pop(token, None)
+            self.revoke(token)
             return False
-        return True
+        # An old local cookie cannot unlock a cloud-profile workspace.
+        try:
+            config = cloud_config()
+        except ValueError:
+            return False
+        identity = self.cloud_sessions.get(token)
+        return (config is None and identity is None) or (identity is not None and identity.config == config)
 
-    async def authenticate(self, password: str) -> tuple[str | None, int]:
+    async def authenticate(self, password: str, email: str = "") -> tuple[str | None, int]:
         now = time.monotonic()
         while self.attempts and now - self.attempts[0] >= FAIL_WINDOW:
             self.attempts.popleft()
@@ -100,24 +110,47 @@ class OwnerAuth:
         if len(password.encode("utf-8")) > 512:
             return None, 401
         try:
+            config = cloud_config()
+        except ValueError:
+            return None, 503
+        if config is not None:
+            if not email or len(email) > 254:
+                return None, 401
+            try:
+                identity = await sign_in(config, email, password)
+            except CloudError:
+                return None, 503
+            if identity is None:
+                return None, 401
+            return self._new_session(identity), 200
+        try:
             salt, digest = read_credential(auth_path())
         except (OSError, TypeError, ValueError, KeyError):
             return None, 503
         actual = await asyncio.to_thread(hash_password, password, salt)
         if not secrets.compare_digest(actual, digest):
             return None, 401
+        return self._new_session(), 200
+
+    def _new_session(self, identity: CloudIdentity | None = None) -> str:
         self.attempts.clear()
         for token in list(self.sessions):
             self.valid(token)
         while len(self.sessions) >= MAX_SESSIONS:
-            self.sessions.pop(next(iter(self.sessions)))
+            self.revoke(next(iter(self.sessions)))
         token = secrets.token_urlsafe(32)
-        self.sessions[token] = time.monotonic() + SESSION_SECONDS
-        return token, 200
+        self.sessions[token] = time.monotonic() + (identity.expires_in if identity else SESSION_SECONDS)
+        if identity:
+            self.cloud_sessions[token] = identity
+        return token
+
+    def cloud_identity(self, token: str | None) -> CloudIdentity | None:
+        return self.cloud_sessions.get(token) if self.valid(token) else None
 
     def revoke(self, token: str | None) -> None:
         if token:
             self.sessions.pop(token, None)
+            self.cloud_sessions.pop(token, None)
 
 
 owner_auth = OwnerAuth()

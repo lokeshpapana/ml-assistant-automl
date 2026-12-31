@@ -3,6 +3,7 @@ from pathlib import Path
 
 from backend.api import (
     auth,
+    cloud_storage,
     automl,
     dataset_acquisition,
     datasets,
@@ -49,6 +50,7 @@ app = FastAPI(
 
 app.add_middleware(OwnerAuthMiddleware)
 app.include_router(auth.router)
+app.include_router(cloud_storage.router)
 app.include_router(projects.router)
 app.include_router(sessions.router)
 app.include_router(datasets.router)

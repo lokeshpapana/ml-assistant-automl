@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cloud storage · AutoML</title>
+<style>
+:root{color-scheme:dark}body{margin:0;background:#11131c;color:#e7e8ef;font:16px system-ui;line-height:1.5}main{max-width:760px;margin:40px auto;padding:0 20px}a{color:#a99cff}section{padding:20px;margin:16px 0;background:#202433;border:1px solid #43485d;border-radius:12px}button,select{font:inherit;border-radius:7px;padding:9px;background:#303649;color:#fff;border:1px solid #606781;max-width:100%}button{background:#7767f3;cursor:pointer}button:disabled{opacity:.5;cursor:default}label{display:block;margin:12px 0}pre{white-space:pre-wrap;overflow-wrap:anywhere}#message{color:#bee4d1}li{margin:8px 0;overflow-wrap:anywhere}
+</style></head><body><main><a href="/static/workspace.html">← Workspace</a>
+<h1>Cloud storage</h1><p id="status" role="status">Checking connection…</p>
+<section id="controls" hidden><h2>Back up selected data</h2>
+<label>Project <select id="project"></select></label>
+<button id="save-project" disabled>Back up project summary</button>
+<p>Includes project name, description, dataset metadata and numeric run metrics. No chat, credentials or files.</p>
+<label>Uploaded dataset <select id="dataset"></select></label>
+<button id="save-dataset" disabled>Back up dataset file</button>
+<p>Uploads only the selected file (up to 10 MiB) and verifies its SHA-256. Local records remain unchanged.</p>
+<label><input type="checkbox" id="confirm"> I authorize sending the selected information to my private Supabase project.</label>
+<p id="message" role="status"></p></section>
+<section id="cloud-records" hidden><h2>Saved cloud records</h2><button id="refresh">Refresh</button><ul id="records"></ul></section>
+</main><script src="/static/cloud-storage.js" defer></script></body></html>
